@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.9.0 - 2026-11-28
+
+- **Built-in Cat Overview Grid Card (`custom:whisker-pet-overview-card`):** Auto-discovers all `sensor.ha_whisker_pet_id_*_health_summary` entities and renders circular avatar cards with health rings, weight vs. baseline deltas, 24h visit counts, urine/feces/zero-waste pills, and last-visit recency with zero manual YAML.
+- **Inline Alert Triage & Header Refresh:** Added one-click **Assign / Reassign / Unassign** cat controls on `pet_id_review` drawers, a **Dismiss** button (`ha_whisker_pet_id.resolve_alert`), and a header **Refresh** button on **Pet Health & Alert Archive**.
+- **Snapshot Lightbox & Inline MP4 Clip Playback:** Clicking any freeze-frame now opens an in-page multi-camera lightbox modal, and active alert drawers include **Play Clip** (`ha_whisker_pet_id.prepare_visit_clip`) to stream bounded local LR5 MP4 chunks inline (pruned to the newest 12 clips).
+- **Native HA GUI Card Editors (`getConfigForm`):** Added visual Home Assistant config editors to all three built-in cards.
+- **Rich Actionable Mobile Push Notifications:** Embedded captured freeze-frame `image` thumbnails, configurable tap-to-open `dashboard_path` links, and Companion App **Research with AI** / **Dismiss** action buttons.
+- **Absence & Weight-Drift Detection:** Added configurable `absence_alert_hours` (default `30h`, with offline-robot guard) and `weight_drift_pct` (default `8.0%`) per-cat health checks and alert lifecycle tracking.
+
 ## 0.8.0 - 2026-11-28
 
 - **Inline AI Alert Research & Fix:** Added `ha_whisker_pet_id.research_alert` and an inline **Research & Fix with AI** button inside active alert drawers on **Pet Health & Alert Archive** (`custom:whisker-health-archive-card`) to trigger deeper video/thumbnail verification (`thumbnail_then_video`, `force=true`) and refresh health status on demand.

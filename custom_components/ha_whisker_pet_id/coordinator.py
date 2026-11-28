@@ -31,6 +31,7 @@ from .const import (
     AUTO_ID_STORE_KEY,
     AUTO_ID_STORE_VERSION,
     AUTO_PET_ID_BACKOFF_MINUTES,
+    CONF_ABSENCE_ALERT_HOURS,
     CONF_AI_TASK_ENTITY,
     CONF_ALERT_COOLDOWN_HOURS,
     CONF_AUTO_PET_ID_CLIP_DELAY_SECONDS,
@@ -41,6 +42,7 @@ from .const import (
     CONF_AUTO_UNASSIGN_SCALE_GLITCHES,
     CONF_CLUSTER_MIN_VISITS,
     CONF_CLUSTER_WINDOW_MINUTES,
+    CONF_DASHBOARD_PATH,
     CONF_ENABLE_DAILY_SUMMARY,
     CONF_ENABLE_HYBRID_FAST_PATH,
     CONF_ENABLE_PUSH_ALERTS,
@@ -54,7 +56,9 @@ from .const import (
     CONF_SUMMARY_HOUR,
     CONF_SUMMARY_MINUTE,
     CONF_VIDEO_ESCALATION,
+    CONF_WEIGHT_DRIFT_PCT,
     CONF_WEIGHT_MISMATCH_LBS,
+    DEFAULT_ABSENCE_ALERT_HOURS,
     DEFAULT_AI_TASK_ENTITY,
     DEFAULT_ALERT_COOLDOWN_HOURS,
     DEFAULT_AUTO_PET_ID_CLIP_DELAY_SECONDS,
@@ -65,6 +69,7 @@ from .const import (
     DEFAULT_AUTO_UNASSIGN_SCALE_GLITCHES,
     DEFAULT_CLUSTER_MIN_VISITS,
     DEFAULT_CLUSTER_WINDOW_MINUTES,
+    DEFAULT_DASHBOARD_PATH,
     DEFAULT_ENABLE_DAILY_SUMMARY,
     DEFAULT_ENABLE_HYBRID_FAST_PATH,
     DEFAULT_ENABLE_PUSH_ALERTS,
@@ -78,6 +83,7 @@ from .const import (
     DEFAULT_SUMMARY_HOUR,
     DEFAULT_SUMMARY_MINUTE,
     DEFAULT_VIDEO_ESCALATION,
+    DEFAULT_WEIGHT_DRIFT_PCT,
     DEFAULT_WEIGHT_MISMATCH_LBS,
     DOMAIN,
     LITTERROBOT_DOMAIN,
@@ -262,6 +268,12 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             window_hours=hours,
             cluster_window_minutes=cluster_window,
             cluster_min_visits=cluster_min,
+            absence_alert_hours=int(
+                self.option(CONF_ABSENCE_ALERT_HOURS, DEFAULT_ABSENCE_ALERT_HOURS)
+            ),
+            weight_drift_pct=float(
+                self.option(CONF_WEIGHT_DRIFT_PCT, DEFAULT_WEIGHT_DRIFT_PCT)
+            ),
             baseline_overrides=clean_baselines or None,
         )
 
@@ -387,6 +399,10 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "flagged_visits_count": context["flagged_visits_count"],
             "clusters_detected": context["clusters_detected"],
             "clusters": context["clusters"],
+            "absence_alert_hours": context["absence_alert_hours"],
+            "weight_drift_pct": context["weight_drift_pct"],
+            "absence_alerts": context["absence_alerts"],
+            "weight_drift_alerts": context["weight_drift_alerts"],
             "pets": context["pets"],
             "pet_avatars": dict(self._pet_avatars),
             **summary,
@@ -477,6 +493,38 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
                 if trigger == "daily_schedule" and report.get("overall_status") == "normal":
                     body = str(report.get("summary_markdown") or report.get("headline") or body)
+                dashboard_path = str(
+                    self.option(CONF_DASHBOARD_PATH, DEFAULT_DASHBOARD_PATH)
+                ).strip()
+                click_url = dashboard_path or None
+                first_snap_url: str | None = None
+                for cl in report.get("clusters") or []:
+                    if isinstance(cl, dict) and cl.get("snapshot_url"):
+                        first_snap_url = str(cl["snapshot_url"])
+                        break
+                first_alert_id: str | None = None
+                clusters_list = report.get("clusters") or []
+                if clusters_list and isinstance(clusters_list[0], dict):
+                    cp = clusters_list[0].get("pet_name")
+                    ce = clusters_list[0].get("end")
+                    if cp and ce:
+                        first_alert_id = f"cluster:{cp}:{ce}"
+                elif report.get("alert_pets"):
+                    first_alert_id = f"pet_health:{report['alert_pets'][0]}"
+                notify_actions = (
+                    [
+                        {
+                            "action": f"WHISKER_RESEARCH:{first_alert_id}",
+                            "title": "Research with AI",
+                        },
+                        {
+                            "action": f"WHISKER_DISMISS:{first_alert_id}",
+                            "title": "Dismiss",
+                        },
+                    ]
+                    if first_alert_id
+                    else None
+                )
                 sent_to = await async_send_health_notifications(
                     self.hass,
                     notify_target=target,
@@ -487,6 +535,9 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         if trigger == "daily_schedule"
                         else "whisker_pet_health_alert"
                     ),
+                    image_url=first_snap_url,
+                    click_url=click_url,
+                    actions=notify_actions,
                 )
                 if sent_to and report.get("clusters"):
                     self.mark_clusters_alerted(report["clusters"])
@@ -1195,12 +1246,43 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         )
 
                 if notify_lines:
+                    dashboard_path = str(
+                        self.option(CONF_DASHBOARD_PATH, DEFAULT_DASHBOARD_PATH)
+                    ).strip()
+                    click_url = dashboard_path or None
+                    first_snap_url: str | None = None
+                    for item in (review_items + action_items):
+                        if item.get("snapshot_url"):
+                            first_snap_url = str(item["snapshot_url"])
+                            break
+                    first_rev_aid: str | None = (
+                        f"pet_id_review:{review_items[0]['event_id']}"
+                        if review_items and review_items[0].get("event_id")
+                        else None
+                    )
+                    notify_actions = (
+                        [
+                            {
+                                "action": f"WHISKER_RESEARCH:{first_rev_aid}",
+                                "title": "Research with AI",
+                            },
+                            {
+                                "action": f"WHISKER_DISMISS:{first_rev_aid}",
+                                "title": "Dismiss",
+                            },
+                        ]
+                        if first_rev_aid
+                        else None
+                    )
                     notified_to = await async_send_health_notifications(
                         self.hass,
                         notify_target=notify_target,
                         title=title,
                         message="\n".join(notify_lines)[:1800],
                         tag="whisker_pet_id_verification",
+                        image_url=first_snap_url,
+                        click_url=click_url,
+                        actions=notify_actions,
                     )
 
             if self._alert_history is not None:
@@ -1257,6 +1339,12 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ),
                 cluster_min_visits=int(
                     hc.option(CONF_CLUSTER_MIN_VISITS, DEFAULT_CLUSTER_MIN_VISITS)
+                ),
+                absence_alert_hours=int(
+                    hc.option(CONF_ABSENCE_ALERT_HOURS, DEFAULT_ABSENCE_ALERT_HOURS)
+                ),
+                weight_drift_pct=float(
+                    hc.option(CONF_WEIGHT_DRIFT_PCT, DEFAULT_WEIGHT_DRIFT_PCT)
                 ),
             )
             fresh_clusters = [

@@ -43,10 +43,14 @@ class TestDefaultsAndStringsParity(unittest.TestCase):
         self.assertEqual(const.DEFAULT_AI_TASK_ENTITY, "")
         self.assertEqual(const.DEFAULT_ROBOT, "")
         self.assertEqual(const.DEFAULT_NOTIFY_SERVICE, "")
+        self.assertEqual(const.DEFAULT_DASHBOARD_PATH, "")
+        self.assertEqual(const.DEFAULT_ABSENCE_ALERT_HOURS, 30)
+        self.assertEqual(const.DEFAULT_WEIGHT_DRIFT_PCT, 8.0)
         self.assertEqual(const.DEFAULT_SNAPSHOT_CAMERA_ENTITY, "")
         self.assertEqual(const.DEFAULT_MIN_VALID_WEIGHT_LBS, 3.0)
         self.assertEqual(const.DEFAULT_MAX_VALID_WEIGHT_LBS, 25.0)
         self.assertEqual(const.SNAPSHOT_MAX_FILES, 60)
+        self.assertEqual(const.CLIP_MAX_FILES, 12)
 
     def test_strings_translations_and_services_parity(self) -> None:
         strings = json.loads((COMPONENT_DIR / "strings.json").read_text(encoding="utf-8"))
@@ -59,12 +63,18 @@ class TestDefaultsAndStringsParity(unittest.TestCase):
         self.assertTrue(
             {
                 const.CONF_ROBOT,
+                const.CONF_DASHBOARD_PATH,
+                const.CONF_ABSENCE_ALERT_HOURS,
+                const.CONF_WEIGHT_DRIFT_PCT,
                 const.CONF_SNAPSHOT_MAX_FILES,
                 const.CONF_MIN_VALID_WEIGHT_LBS,
                 const.CONF_MAX_VALID_WEIGHT_LBS,
                 const.CONF_WEIGHT_MISMATCH_LBS,
             }.issubset(opt_fields)
         )
+
+        self.assertIn("resolve_alert", strings["services"])
+        self.assertIn("prepare_visit_clip", strings["services"])
 
         if yaml is not None:
             services = yaml.safe_load(
@@ -77,6 +87,9 @@ class TestDefaultsAndStringsParity(unittest.TestCase):
                     const.CONF_ROBOT,
                     const.CONF_AI_TASK_ENTITY,
                     const.CONF_NOTIFY_SERVICE,
+                    const.CONF_DASHBOARD_PATH,
+                    const.CONF_ABSENCE_ALERT_HOURS,
+                    const.CONF_WEIGHT_DRIFT_PCT,
                     const.CONF_SNAPSHOT_CAMERA_ENTITY,
                     const.CONF_SNAPSHOT_MAX_FILES,
                     const.CONF_MIN_VALID_WEIGHT_LBS,

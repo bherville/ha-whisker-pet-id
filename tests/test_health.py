@@ -354,5 +354,116 @@ class TestCleanBaselinesAndScaleAnomalyFiltering(unittest.TestCase):
         )
 
 
+class TestAbsenceWeightDriftAndRichNotifications(unittest.IsolatedAsyncioTestCase):
+    """Verify v0.9.0 absence alerts, weight drift thresholds, and rich mobile notifications."""
+
+    def test_absence_and_weight_drift_alerts_with_guards(self) -> None:
+        now = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+        pets = [
+            {"name": "Milo", "estimated_weight_lbs": 10.0},
+            {"name": "Nora", "estimated_weight_lbs": 12.0},
+        ]
+        # Milo silent for 36h (> 30h threshold); Nora has 4 clean weights averaging ~13.2 lb (+10% drift >= 8%)
+        visits = [
+            {
+                "type": "PET_VISIT",
+                "timestamp": (now - timedelta(hours=36)).isoformat(),
+                "assigned_pets": ["Milo"],
+                "weight_lbs": 10.1,
+                "duration_seconds": 80,
+                "waste_type": "urine",
+                "waste_weight": 40.0,
+                "flags": [],
+            },
+            *[
+                {
+                    "type": "PET_VISIT",
+                    "timestamp": (now - timedelta(hours=h)).isoformat(),
+                    "assigned_pets": ["Nora"],
+                    "weight_lbs": 13.2,
+                    "duration_seconds": 75,
+                    "waste_type": "urine",
+                    "waste_weight": 50.0,
+                    "flags": [],
+                }
+                for h in (2, 5, 9, 14)
+            ],
+        ]
+        ctx = health.build_health_context(
+            visits,
+            pets,
+            tz_name="UTC",
+            now=now,
+            baseline_overrides={"Milo": 10.0, "Nora": 12.0},
+            absence_alert_hours=30,
+            weight_drift_pct=8.0,
+        )
+        self.assertTrue(ctx["pets"]["Milo"]["absence_alert"])
+        self.assertGreaterEqual(ctx["pets"]["Milo"]["hours_since_last_visit"], 36.0)
+        self.assertEqual(len(ctx["absence_alerts"]), 1)
+        self.assertEqual(ctx["absence_alerts"][0]["pet_name"], "Milo")
+
+        self.assertTrue(ctx["pets"]["Nora"]["weight_drift_alert"])
+        self.assertAlmostEqual(ctx["pets"]["Nora"]["weight_drift_pct"], 10.0, places=1)
+        self.assertEqual(len(ctx["weight_drift_alerts"]), 1)
+        self.assertEqual(ctx["weight_drift_alerts"][0]["pet_name"], "Nora")
+
+        fb = health.build_fallback_health_summary(ctx)
+        self.assertEqual(fb["overall_status"], "watch")
+        self.assertIn("Milo", fb["alert_pets"])
+        self.assertIn("Nora", fb["alert_pets"])
+
+        # Setting 0 disables both checks cleanly
+        ctx_disabled = health.build_health_context(
+            visits,
+            pets,
+            tz_name="UTC",
+            now=now,
+            baseline_overrides={"Milo": 10.0, "Nora": 12.0},
+            absence_alert_hours=0,
+            weight_drift_pct=0.0,
+        )
+        self.assertEqual(ctx_disabled["absence_alerts"], [])
+        self.assertEqual(ctx_disabled["weight_drift_alerts"], [])
+        self.assertFalse(ctx_disabled["pets"]["Milo"]["absence_alert"])
+        self.assertFalse(ctx_disabled["pets"]["Nora"]["weight_drift_alert"])
+
+    async def test_rich_mobile_notifications_include_media_link_and_actions(self) -> None:
+        calls = []
+
+        async def fake_call(domain, service, data, blocking=True):
+            calls.append((domain, service, data))
+
+        hass = SimpleNamespace(
+            services=SimpleNamespace(
+                has_service=lambda dom, svc: dom == "notify" and svc == "mobile_app_phone",
+                async_call=fake_call,
+            )
+        )
+        actions = [
+            {"action": "WHISKER_RESEARCH:evt1", "title": "Research with AI"},
+            {"action": "WHISKER_DISMISS:evt1", "title": "Dismiss"},
+        ]
+        sent = await health.async_send_health_notifications(
+            hass,
+            notify_target="notify.mobile_app_phone",
+            title="Whisker Pet ID Review",
+            message="Tap to review frame.",
+            image_url="/local/ha_whisker_pet_id/snapshots/visit_1.jpg",
+            click_url="/pet-health/overview",
+            actions=actions,
+        )
+        self.assertEqual(sent, ["notify.mobile_app_phone"])
+        payload = calls[0][2]
+        self.assertEqual(payload["data"]["image"], "/local/ha_whisker_pet_id/snapshots/visit_1.jpg")
+        self.assertEqual(
+            payload["data"]["attachment"],
+            {"url": "/local/ha_whisker_pet_id/snapshots/visit_1.jpg"},
+        )
+        self.assertEqual(payload["data"]["url"], "/pet-health/overview")
+        self.assertEqual(payload["data"]["clickAction"], "/pet-health/overview")
+        self.assertEqual(payload["data"]["actions"], actions)
+
+
 if __name__ == "__main__":
     unittest.main()

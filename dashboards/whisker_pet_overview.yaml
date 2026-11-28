@@ -1,0 +1,21 @@
+views:
+  - title: Cat Health Overview
+    path: overview
+    icon: mdi:cat
+    cards:
+      - type: custom:whisker-pet-overview-card
+        title: Cat Health Overview
+        show_summary: true
+      - type: custom:whisker-health-archive-card
+        title: Pet Health & Alert Archive
+        health_entity: sensor.ha_whisker_pet_id_health_summary
+        alert_history_entity: sensor.ha_whisker_pet_id_alert_history
+        default_filter: active
+        page_size: 8
+        max_rows: 25
+      - type: custom:whisker-auto-pet-id-card
+        title: Smart Cat ID
+        entity: sensor.ha_whisker_pet_id_ai_pet_id_status
+        fix_button_entity: button.ha_whisker_pet_id_fix_pet_id_mismatches
+        page_size: 5
+        max_rows: 25

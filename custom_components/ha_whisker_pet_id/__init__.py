@@ -30,6 +30,8 @@ from .const import (
     AUTO_PET_ID_CONFIDENCE_LEVELS,
     AUTO_PET_ID_MODES,
     AUTO_PET_ID_NOTIFY_MODES,
+    CLIP_MAX_FILES,
+    CONF_ABSENCE_ALERT_HOURS,
     CONF_AI_TASK_ENTITY,
     CONF_ALERT_COOLDOWN_HOURS,
     CONF_AUTO_PET_ID_CLIP_DELAY_SECONDS,
@@ -40,6 +42,7 @@ from .const import (
     CONF_AUTO_UNASSIGN_SCALE_GLITCHES,
     CONF_CLUSTER_MIN_VISITS,
     CONF_CLUSTER_WINDOW_MINUTES,
+    CONF_DASHBOARD_PATH,
     CONF_ENABLE_DAILY_SUMMARY,
     CONF_ENABLE_HYBRID_FAST_PATH,
     CONF_ENABLE_PUSH_ALERTS,
@@ -53,6 +56,7 @@ from .const import (
     CONF_SUMMARY_HOUR,
     CONF_SUMMARY_MINUTE,
     CONF_VIDEO_ESCALATION,
+    CONF_WEIGHT_DRIFT_PCT,
     CONF_WEIGHT_MISMATCH_LBS,
     DEFAULT_MAX_CLIP_DELTA_SECONDS,
     DEFAULT_MAX_VALID_WEIGHT_LBS,
@@ -66,13 +70,16 @@ from .const import (
     SERVICE_GET_CLIP_URLS,
     SERVICE_GET_PETS,
     SERVICE_LIST_VISITS,
+    SERVICE_PREPARE_VISIT_CLIP,
     SERVICE_REASSIGN_VISIT,
     SERVICE_RESEARCH_ALERT,
+    SERVICE_RESOLVE_ALERT,
     SERVICE_VERIFY_VISITS_WITH_AI,
     VIDEO_ESCALATION_MODES,
 )
 from .coordinator import WhiskerHealthCoordinator, WhiskerPetIdCoordinator
 from .frontend import async_register_frontend_cards
+from .vision_id import async_cache_visit_clip
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -132,6 +139,7 @@ CONFIGURE_HEALTH_SCHEMA = vol.Schema(
         vol.Optional(CONF_ROBOT): cv.string,
         vol.Optional(CONF_AI_TASK_ENTITY): cv.string,
         vol.Optional(CONF_NOTIFY_SERVICE): cv.string,
+        vol.Optional(CONF_DASHBOARD_PATH): cv.string,
         vol.Optional(CONF_SNAPSHOT_CAMERA_ENTITY): cv.string,
         vol.Optional(CONF_SNAPSHOT_MAX_FILES): vol.All(
             vol.Coerce(int), vol.Range(min=10, max=500)
@@ -144,6 +152,12 @@ CONFIGURE_HEALTH_SCHEMA = vol.Schema(
         ),
         vol.Optional(CONF_WEIGHT_MISMATCH_LBS): vol.All(
             vol.Coerce(float), vol.Range(min=0.25, max=5.0)
+        ),
+        vol.Optional(CONF_ABSENCE_ALERT_HOURS): vol.All(
+            vol.Coerce(int), vol.Range(min=0, max=72)
+        ),
+        vol.Optional(CONF_WEIGHT_DRIFT_PCT): vol.All(
+            vol.Coerce(float), vol.Range(min=0.0, max=25.0)
         ),
         vol.Optional(CONF_ENABLE_DAILY_SUMMARY): cv.boolean,
         vol.Optional(CONF_SUMMARY_HOUR): vol.All(vol.Coerce(int), vol.Range(min=0, max=23)),
@@ -204,6 +218,20 @@ RESEARCH_ALERT_SCHEMA = vol.Schema(
         vol.Optional("event_id"): cv.string,
         vol.Optional("pet"): cv.string,
         vol.Optional("refresh_summary", default=True): cv.boolean,
+        vol.Optional("robot"): cv.string,
+    }
+)
+
+RESOLVE_ALERT_SCHEMA = vol.Schema(
+    {
+        vol.Required("alert_id"): cv.string,
+        vol.Optional("reason"): cv.string,
+    }
+)
+
+PREPARE_VISIT_CLIP_SCHEMA = vol.Schema(
+    {
+        vol.Required("event_id"): cv.string,
         vol.Optional("robot"): cv.string,
     }
 )
@@ -450,6 +478,75 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             ),
         }
 
+    async def handle_resolve_alert(call: ServiceCall) -> ServiceResponse:
+        histories = _iter_alert_histories(hass)
+        if not histories:
+            raise HomeAssistantError(
+                "HA Whisker Pet ID is not configured yet. Add the integration first."
+            )
+        alert_id = str(call.data["alert_id"]).strip()
+        reason = str(call.data.get("reason") or "Dismissed by user").strip()
+        resolved = await histories[0].async_resolve_alert(
+            alert_id, reason=reason, dismissed=True
+        )
+        return {"resolved": resolved, "alert_id": alert_id}
+
+    async def handle_prepare_visit_clip(call: ServiceCall) -> ServiceResponse:
+        event_id = str(call.data["event_id"]).strip()
+        if not event_id:
+            raise HomeAssistantError("event_id is required.")
+        cfg_robot, mismatch_lbs, min_weight, max_weight = _configured_defaults(hass)
+        robot_arg = call.data.get("robot") or cfg_robot
+        visits_resp = await async_list_visits(
+            hass,
+            robot_id=robot_arg,
+            limit=80,
+            activity_type="PET_VISIT",
+            include_clips=True,
+            mismatch_threshold_lbs=mismatch_lbs,
+            min_valid_weight_lbs=min_weight,
+            max_valid_weight_lbs=max_weight,
+        )
+        matched_visit = next(
+            (
+                v
+                for v in (visits_resp.get("visits") or [])
+                if str(v.get("event_id") or "").strip() == event_id
+            ),
+            None,
+        )
+        if matched_visit is None:
+            raise HomeAssistantError(
+                f"Visit '{event_id}' was not found in the recent activity window."
+            )
+        clip_id = ""
+        for clip in matched_visit.get("matched_clips") or []:
+            if isinstance(clip, dict) and clip.get("clip_id"):
+                clip_id = str(clip["clip_id"]).strip()
+                break
+        if not clip_id:
+            raise HomeAssistantError(
+                f"No recorded camera clip found for visit '{event_id}'."
+            )
+
+        from .api import get_litterrobot_runtime
+
+        _, _, account = get_litterrobot_runtime(hass)
+        websession = getattr(getattr(account, "session", None), "websession", None)
+        clip_res = await async_cache_visit_clip(
+            hass,
+            websession,
+            event_id=event_id,
+            clip_id=clip_id,
+            robot_id=robot_arg,
+            max_files=CLIP_MAX_FILES,
+        )
+        for hist in _iter_alert_histories(hass):
+            await hist.async_attach_clip_url_by_event_id(
+                event_id, str(clip_res["clip_url"])
+            )
+        return clip_res
+
     hass.services.async_register(
         DOMAIN,
         SERVICE_GET_PETS,
@@ -513,6 +610,20 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=RESEARCH_ALERT_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_RESOLVE_ALERT,
+        handle_resolve_alert,
+        schema=RESOLVE_ALERT_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_PREPARE_VISIT_CLIP,
+        handle_prepare_visit_clip,
+        schema=PREPARE_VISIT_CLIP_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
 
     return True
 
@@ -546,6 +657,29 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "alert_history": alert_history,
     }
 
+    async def _handle_mobile_notification_action(event: Any) -> None:
+        action_raw = str((getattr(event, "data", None) or {}).get("action") or "").strip()
+        if action_raw.startswith("WHISKER_DISMISS:"):
+            aid = action_raw.split(":", 1)[1].strip()
+            if aid:
+                await alert_history.async_resolve_alert(
+                    aid, reason="Dismissed from notification", dismissed=True
+                )
+        elif action_raw.startswith("WHISKER_RESEARCH:"):
+            aid = action_raw.split(":", 1)[1].strip()
+            if aid and hass.services.has_service(DOMAIN, SERVICE_RESEARCH_ALERT):
+                await hass.services.async_call(
+                    DOMAIN,
+                    SERVICE_RESEARCH_ALERT,
+                    {"alert_id": aid, "refresh_summary": True},
+                    blocking=False,
+                )
+
+    entry.async_on_unload(
+        hass.bus.async_listen(
+            "mobile_app_notification_action", _handle_mobile_notification_action
+        )
+    )
     entry.async_on_unload(entry.add_update_listener(_async_reload_entry))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True

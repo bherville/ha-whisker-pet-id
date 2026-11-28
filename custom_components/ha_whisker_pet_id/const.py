@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "ha_whisker_pet_id"
-INTEGRATION_VERSION = "0.8.0"
+INTEGRATION_VERSION = "0.9.0"
 FRONTEND_SCRIPT_URL = f"/{DOMAIN}/cards.js"
 LITTERROBOT_DOMAIN = "litterrobot"
 
@@ -19,11 +19,14 @@ DEFAULT_MAX_CLIP_DELTA_SECONDS = 360
 CONF_ROBOT = "robot"
 CONF_AI_TASK_ENTITY = "ai_task_entity"
 CONF_NOTIFY_SERVICE = "notify_service"
+CONF_DASHBOARD_PATH = "dashboard_path"
 CONF_SNAPSHOT_CAMERA_ENTITY = "snapshot_camera_entity"
 CONF_SNAPSHOT_MAX_FILES = "snapshot_max_files"
 CONF_MIN_VALID_WEIGHT_LBS = "min_valid_weight_lbs"
 CONF_MAX_VALID_WEIGHT_LBS = "max_valid_weight_lbs"
 CONF_WEIGHT_MISMATCH_LBS = "weight_mismatch_lbs"
+CONF_ABSENCE_ALERT_HOURS = "absence_alert_hours"
+CONF_WEIGHT_DRIFT_PCT = "weight_drift_pct"
 CONF_ENABLE_DAILY_SUMMARY = "enable_daily_summary"
 CONF_SUMMARY_HOUR = "summary_hour"
 CONF_SUMMARY_MINUTE = "summary_minute"
@@ -45,7 +48,10 @@ CONF_AUTO_PET_ID_CLIP_DELAY_SECONDS = "auto_pet_id_clip_delay_seconds"
 DEFAULT_ROBOT = ""
 DEFAULT_AI_TASK_ENTITY = ""
 DEFAULT_NOTIFY_SERVICE = ""
+DEFAULT_DASHBOARD_PATH = ""
 DEFAULT_SNAPSHOT_CAMERA_ENTITY = ""
+DEFAULT_ABSENCE_ALERT_HOURS = 30
+DEFAULT_WEIGHT_DRIFT_PCT = 8.0
 DEFAULT_ENABLE_DAILY_SUMMARY = True
 DEFAULT_SUMMARY_HOUR = 8
 DEFAULT_SUMMARY_MINUTE = 0
@@ -85,6 +91,9 @@ SNAPSHOT_WWW_SUBDIR = "ha_whisker_pet_id/snapshots"
 SNAPSHOT_LOCAL_URL_PREFIX = "/local/ha_whisker_pet_id/snapshots"
 SNAPSHOT_MAX_FILES = 60
 SNAPSHOT_LIVE_CAMERA_MAX_AGE_SECONDS = 900
+CLIP_WWW_SUBDIR = "ha_whisker_pet_id/clips"
+CLIP_LOCAL_URL_PREFIX = "/local/ha_whisker_pet_id/clips"
+CLIP_MAX_FILES = 12
 AUTO_ID_STORE_KEY = f"{DOMAIN}.auto_id_state"
 AUTO_ID_STORE_VERSION = 1
 
@@ -92,7 +101,13 @@ ALERT_HISTORY_STORE_KEY = f"{DOMAIN}.alert_history"
 ALERT_HISTORY_STORE_VERSION = 1
 ALERT_HISTORY_MAX_ENTRIES = 200
 EVENT_ALERT = f"{DOMAIN}_alert"
-ALERT_SOURCES = ("health_cluster", "health_summary", "pet_id_review")
+ALERT_SOURCES = (
+    "health_cluster",
+    "health_summary",
+    "health_absence",
+    "health_weight_drift",
+    "pet_id_review",
+)
 ALERT_SEVERITIES = ("watch", "alert")
 
 SERVICE_GET_PETS = "get_pets"
@@ -104,3 +119,5 @@ SERVICE_CONFIGURE_HEALTH = "configure_health"
 SERVICE_VERIFY_VISITS_WITH_AI = "verify_visits_with_ai"
 SERVICE_GET_ALERT_HISTORY = "get_alert_history"
 SERVICE_RESEARCH_ALERT = "research_alert"
+SERVICE_RESOLVE_ALERT = "resolve_alert"
+SERVICE_PREPARE_VISIT_CLIP = "prepare_visit_clip"

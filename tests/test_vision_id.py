@@ -607,6 +607,52 @@ class TestVisitSnapshotCapture(unittest.IsolatedAsyncioTestCase):
             )
         )
 
+    def test_clip_cache_prunes_oldest_files(self) -> None:
+        import asyncio
+        import os
+        from unittest.mock import AsyncMock, patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            clip_dir = Path(tmpdir) / "www/ha_whisker_pet_id/clips"
+            clip_dir.mkdir(parents=True, exist_ok=True)
+            for idx, mtime in enumerate((100.0, 200.0, 300.0)):
+                p = clip_dir / f"visit_{idx}.mp4"
+                p.write_bytes(b"mp4bytes")
+                os.utime(p, (mtime, mtime))
+
+            removed = vision_id._prune_clips_sync(clip_dir, max_files=2)
+            self.assertEqual(removed, 1)
+            remaining = sorted(f.name for f in clip_dir.glob("*.mp4"))
+            self.assertEqual(remaining, ["visit_1.mp4", "visit_2.mp4"])
+
+            hass = SimpleNamespace(
+                config=SimpleNamespace(path=lambda *parts: str(Path(tmpdir).joinpath(*parts))),
+                async_add_executor_job=AsyncMock(side_effect=lambda fn, *a: fn(*a)),
+            )
+
+            async def fake_download(hass_arg, websession_arg, url, dest_path, **kwargs):
+                Path(dest_path).write_bytes(b"mp4data")
+
+            with (
+                patch.object(
+                    vision_id,
+                    "async_get_clip_urls",
+                    new=AsyncMock(return_value={"chunks": [{"download_url": "https://example.invalid/c.mp4"}]}),
+                ),
+                patch.object(vision_id, "async_download_media_file", side_effect=fake_download),
+            ):
+                clip_res = asyncio.run(
+                    vision_id.async_cache_visit_clip(
+                        hass,
+                        object(),
+                        event_id="evt/clip-1",
+                        clip_id="clip-1",
+                        max_files=2,
+                    )
+                )
+            self.assertEqual(clip_res["clip_url"], "/local/ha_whisker_pet_id/clips/clip_evt_clip-1.mp4")
+            self.assertLessEqual(len(list(clip_dir.glob("*.mp4"))), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

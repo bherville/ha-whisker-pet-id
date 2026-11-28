@@ -336,6 +336,97 @@ class TestAlertHistoryManager(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(alert["details"]["snapshots"], snaps)
         self.assertEqual(alert["details"]["snapshot_url"], snaps[0]["url"])
 
+        clip_updated = await mgr.async_attach_clip_url_by_event_id(
+            "evt-1",
+            "/local/ha_whisker_pet_id/clips/visit_evt_1_cam0.mp4",
+        )
+        self.assertEqual(clip_updated, 1)
+        self.assertEqual(
+            mgr.get_sensor_payload()["recent_alerts"][0]["details"]["clip_url"],
+            "/local/ha_whisker_pet_id/clips/visit_evt_1_cam0.mp4",
+        )
+
+    async def test_resolve_dismissed_preserves_across_sync_and_reopens(self) -> None:
+        hass, _ = self._make_hass()
+        mgr = alert_history.AlertHistoryManager(hass, max_entries=20)
+        t0 = datetime(2026, 11, 28, 12, 0, tzinfo=timezone.utc)
+
+        await mgr.async_record_health_report(
+            {
+                "overall_status": "normal",
+                "headline": "Sterling absent",
+                "pet_summaries": {},
+                "absence_alerts": [
+                    {
+                        "pet_name": "Sterling",
+                        "hours_since_last_visit": 34.5,
+                        "threshold_hours": 30,
+                        "last_visit_at": (t0 - timedelta(hours=34, minutes=30)).isoformat(),
+                        "severity": "watch",
+                    }
+                ],
+                "weight_drift_alerts": [],
+                "clusters": [],
+            },
+            now=t0,
+        )
+        self.assertEqual(mgr.get_sensor_payload()["active_count"], 1)
+
+        resolved_ok = await mgr.async_resolve_alert(
+            "pet_absence:Sterling",
+            reason="Travelling with Sterling",
+            dismissed=True,
+            now=t0 + timedelta(minutes=5),
+        )
+        self.assertTrue(resolved_ok)
+        self.assertEqual(mgr.get_sensor_payload()["active_count"], 0)
+        sterling_entry = next(
+            a for a in mgr.get_sensor_payload()["recent_alerts"] if a["alert_id"] == "pet_absence:Sterling"
+        )
+        self.assertTrue(sterling_entry["details"]["dismissed"])
+
+        # Re-syncing the same ongoing watch condition keeps it dismissed
+        await mgr.async_record_health_report(
+            {
+                "overall_status": "normal",
+                "headline": "Sterling still absent",
+                "pet_summaries": {},
+                "absence_alerts": [
+                    {
+                        "pet_name": "Sterling",
+                        "hours_since_last_visit": 36.0,
+                        "threshold_hours": 30,
+                        "severity": "watch",
+                    }
+                ],
+                "weight_drift_alerts": [],
+                "clusters": [],
+            },
+            now=t0 + timedelta(minutes=30),
+        )
+        self.assertEqual(mgr.get_sensor_payload()["active_count"], 0)
+
+        # Escalation to 'alert' severity reopens the dismissed absence alert
+        await mgr.async_record_health_report(
+            {
+                "overall_status": "normal",
+                "headline": "Sterling absent critically long",
+                "pet_summaries": {},
+                "absence_alerts": [
+                    {
+                        "pet_name": "Sterling",
+                        "hours_since_last_visit": 50.0,
+                        "threshold_hours": 30,
+                        "severity": "alert",
+                    }
+                ],
+                "weight_drift_alerts": [],
+                "clusters": [],
+            },
+            now=t0 + timedelta(hours=14),
+        )
+        self.assertEqual(mgr.get_sensor_payload()["active_count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

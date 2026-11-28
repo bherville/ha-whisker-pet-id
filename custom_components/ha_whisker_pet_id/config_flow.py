@@ -16,6 +16,7 @@ from .const import (
     AUTO_PET_ID_CONFIDENCE_LEVELS,
     AUTO_PET_ID_MODES,
     AUTO_PET_ID_NOTIFY_MODES,
+    CONF_ABSENCE_ALERT_HOURS,
     CONF_AI_TASK_ENTITY,
     CONF_ALERT_COOLDOWN_HOURS,
     CONF_AUTO_PET_ID_CLIP_DELAY_SECONDS,
@@ -26,6 +27,7 @@ from .const import (
     CONF_AUTO_UNASSIGN_SCALE_GLITCHES,
     CONF_CLUSTER_MIN_VISITS,
     CONF_CLUSTER_WINDOW_MINUTES,
+    CONF_DASHBOARD_PATH,
     CONF_ENABLE_DAILY_SUMMARY,
     CONF_ENABLE_HYBRID_FAST_PATH,
     CONF_ENABLE_PUSH_ALERTS,
@@ -39,7 +41,9 @@ from .const import (
     CONF_SUMMARY_HOUR,
     CONF_SUMMARY_MINUTE,
     CONF_VIDEO_ESCALATION,
+    CONF_WEIGHT_DRIFT_PCT,
     CONF_WEIGHT_MISMATCH_LBS,
+    DEFAULT_ABSENCE_ALERT_HOURS,
     DEFAULT_AI_TASK_ENTITY,
     DEFAULT_ALERT_COOLDOWN_HOURS,
     DEFAULT_AUTO_PET_ID_CLIP_DELAY_SECONDS,
@@ -50,6 +54,7 @@ from .const import (
     DEFAULT_AUTO_UNASSIGN_SCALE_GLITCHES,
     DEFAULT_CLUSTER_MIN_VISITS,
     DEFAULT_CLUSTER_WINDOW_MINUTES,
+    DEFAULT_DASHBOARD_PATH,
     DEFAULT_ENABLE_DAILY_SUMMARY,
     DEFAULT_ENABLE_HYBRID_FAST_PATH,
     DEFAULT_ENABLE_PUSH_ALERTS,
@@ -58,6 +63,12 @@ from .const import (
     DEFAULT_MIN_VALID_WEIGHT_LBS,
     DEFAULT_NOTIFY_SERVICE,
     DEFAULT_ROBOT,
+    DEFAULT_SNAPSHOT_CAMERA_ENTITY,
+    DEFAULT_SUMMARY_HOUR,
+    DEFAULT_SUMMARY_MINUTE,
+    DEFAULT_VIDEO_ESCALATION,
+    DEFAULT_WEIGHT_DRIFT_PCT,
+    DEFAULT_WEIGHT_MISMATCH_LBS,
     DEFAULT_SNAPSHOT_CAMERA_ENTITY,
     DEFAULT_SUMMARY_HOUR,
     DEFAULT_SUMMARY_MINUTE,
@@ -140,6 +151,9 @@ class WhiskerPetIdConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             CONF_NOTIFY_SERVICE: str(
                                 user_input.get(CONF_NOTIFY_SERVICE) or DEFAULT_NOTIFY_SERVICE
                             ).strip(),
+                            CONF_DASHBOARD_PATH: str(
+                                user_input.get(CONF_DASHBOARD_PATH) or DEFAULT_DASHBOARD_PATH
+                            ).strip(),
                             CONF_SNAPSHOT_CAMERA_ENTITY: str(
                                 user_input.get(CONF_SNAPSHOT_CAMERA_ENTITY)
                                 or DEFAULT_SNAPSHOT_CAMERA_ENTITY
@@ -148,6 +162,8 @@ class WhiskerPetIdConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                             CONF_MIN_VALID_WEIGHT_LBS: DEFAULT_MIN_VALID_WEIGHT_LBS,
                             CONF_MAX_VALID_WEIGHT_LBS: DEFAULT_MAX_VALID_WEIGHT_LBS,
                             CONF_WEIGHT_MISMATCH_LBS: DEFAULT_WEIGHT_MISMATCH_LBS,
+                            CONF_ABSENCE_ALERT_HOURS: DEFAULT_ABSENCE_ALERT_HOURS,
+                            CONF_WEIGHT_DRIFT_PCT: DEFAULT_WEIGHT_DRIFT_PCT,
                             CONF_ENABLE_DAILY_SUMMARY: DEFAULT_ENABLE_DAILY_SUMMARY,
                             CONF_SUMMARY_HOUR: DEFAULT_SUMMARY_HOUR,
                             CONF_SUMMARY_MINUTE: DEFAULT_SUMMARY_MINUTE,
@@ -232,6 +248,7 @@ class WhiskerPetIdOptionsFlowHandler(config_entries.OptionsFlow):
                     CONF_ROBOT,
                     CONF_AI_TASK_ENTITY,
                     CONF_NOTIFY_SERVICE,
+                    CONF_DASHBOARD_PATH,
                     CONF_SNAPSHOT_CAMERA_ENTITY,
                 ):
                     cleaned[str_key] = str(cleaned.get(str_key) or "").strip()
@@ -265,6 +282,10 @@ class WhiskerPetIdOptionsFlowHandler(config_entries.OptionsFlow):
                 _optional_suggested(
                     CONF_NOTIFY_SERVICE,
                     opts.get(CONF_NOTIFY_SERVICE, DEFAULT_NOTIFY_SERVICE),
+                ): selector.TextSelector(),
+                _optional_suggested(
+                    CONF_DASHBOARD_PATH,
+                    opts.get(CONF_DASHBOARD_PATH, DEFAULT_DASHBOARD_PATH),
                 ): selector.TextSelector(),
                 _optional_suggested(
                     CONF_SNAPSHOT_CAMERA_ENTITY,
@@ -324,6 +345,34 @@ class WhiskerPetIdOptionsFlowHandler(config_entries.OptionsFlow):
                         max=5.0,
                         step=0.05,
                         unit_of_measurement="lb",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Optional(
+                    CONF_ABSENCE_ALERT_HOURS,
+                    default=int(
+                        opts.get(CONF_ABSENCE_ALERT_HOURS, DEFAULT_ABSENCE_ALERT_HOURS)
+                    ),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0,
+                        max=72,
+                        step=1,
+                        unit_of_measurement="h",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Optional(
+                    CONF_WEIGHT_DRIFT_PCT,
+                    default=float(
+                        opts.get(CONF_WEIGHT_DRIFT_PCT, DEFAULT_WEIGHT_DRIFT_PCT)
+                    ),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0.0,
+                        max=25.0,
+                        step=0.5,
+                        unit_of_measurement="%",
                         mode=selector.NumberSelectorMode.BOX,
                     )
                 ),

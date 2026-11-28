@@ -22,6 +22,9 @@ from .api import (
 from .const import (
     AVATAR_LOCAL_URL_PREFIX,
     AVATAR_WWW_SUBDIR,
+    CLIP_LOCAL_URL_PREFIX,
+    CLIP_MAX_FILES,
+    CLIP_WWW_SUBDIR,
     DEFAULT_MAX_TARGET_WEIGHT_DELTA_LBS,
     DEFAULT_MAX_VALID_WEIGHT_LBS,
     DEFAULT_MIN_VALID_WEIGHT_LBS,
@@ -604,6 +607,92 @@ async def async_save_visit_snapshots(
             _LOGGER.debug("Failed pruning snapshots in %s: %s", snap_dir, err)
 
     return snapshots
+
+
+def get_clip_www_dir(hass: HomeAssistant) -> Path:
+    """Return the www directory for bounded on-demand MP4 visit clips."""
+    config = getattr(hass, "config", None)
+    path_fn = getattr(config, "path", None)
+    if callable(path_fn):
+        return Path(path_fn("www", CLIP_WWW_SUBDIR))
+    return Path("/tmp") / CLIP_WWW_SUBDIR
+
+
+def _prune_clips_sync(clip_dir: Path, max_files: int = CLIP_MAX_FILES) -> int:
+    """Keep only the newest max_files *.mp4 clips on disk."""
+    if not clip_dir.is_dir():
+        return 0
+    files = sorted(
+        (p for p in clip_dir.glob("*.mp4") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    removed = 0
+    for stale_path in files[max(0, max_files) :]:
+        try:
+            stale_path.unlink(missing_ok=True)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
+async def async_cache_visit_clip(
+    hass: HomeAssistant,
+    websession: Any,
+    *,
+    event_id: str,
+    clip_id: str,
+    robot_id: str | None = None,
+    max_files: int = CLIP_MAX_FILES,
+) -> dict[str, Any]:
+    """Download and locally cache a visit's MP4 clip for inline card playback."""
+    clean_eid = str(event_id or "").strip() or "visit"
+    safe_eid = _safe_slug(clean_eid)
+    clip_dir = get_clip_www_dir(hass)
+    filename = f"clip_{safe_eid}.mp4"
+    dest_path = clip_dir / filename
+
+    if dest_path.is_file() and dest_path.stat().st_size > 0:
+        return {
+            "event_id": clean_eid,
+            "clip_id": str(clip_id),
+            "clip_url": f"{CLIP_LOCAL_URL_PREFIX}/{filename}",
+            "cached": True,
+        }
+
+    if websession is None:
+        raise HomeAssistantError("Whisker HTTP session is unavailable.")
+
+    clip_urls = await async_get_clip_urls(
+        hass, clip_id=str(clip_id), robot_id=robot_id
+    )
+    selected = _select_video_chunks(clip_urls.get("chunks") or [])
+    if not selected or not selected[0].get("download_url"):
+        raise HomeAssistantError(
+            f"No downloadable MP4 chunks found for clip '{clip_id}'."
+        )
+
+    await async_download_media_file(
+        hass,
+        websession,
+        str(selected[0]["download_url"]),
+        dest_path,
+        max_bytes=_MAX_VIDEO_CHUNK_BYTES,
+    )
+    try:
+        await hass.async_add_executor_job(
+            _prune_clips_sync, clip_dir, max(1, int(max_files))
+        )
+    except Exception as err:
+        _LOGGER.debug("Failed pruning clips in %s: %s", clip_dir, err)
+
+    return {
+        "event_id": clean_eid,
+        "clip_id": str(clip_id),
+        "clip_url": f"{CLIP_LOCAL_URL_PREFIX}/{filename}",
+        "cached": False,
+    }
 
 
 def _format_roster_lines(

@@ -183,7 +183,16 @@ class AlertHistoryManager:
                     cluster_details["snapshots"] = list(prev_details["snapshots"])
                 if not cluster_details.get("snapshot_url") and prev_details.get("snapshot_url"):
                     cluster_details["snapshot_url"] = prev_details["snapshot_url"]
-                if existing.get("status") != "active":
+                if prev_details.get("clip_url") and not cluster_details.get("clip_url"):
+                    cluster_details["clip_url"] = prev_details["clip_url"]
+                was_dismissed = bool(prev_details.get("dismissed")) and int(
+                    prev_details.get("count") or 0
+                ) >= count
+                if was_dismissed:
+                    cluster_details["dismissed"] = True
+                    if prev_details.get("dismiss_reason"):
+                        cluster_details["dismiss_reason"] = prev_details["dismiss_reason"]
+                elif existing.get("status") != "active":
                     existing["status"] = "active"
                     existing["resolved_at"] = None
                     changed = True
@@ -367,6 +376,161 @@ class AlertHistoryManager:
                     changed = True
                     resolved += 1
 
+        # 3. Sync absence (no recent visits) alerts per cat
+        if not is_startup_fallback:
+            active_absence_ids: set[str] = set()
+            for abs_item in report.get("absence_alerts") or []:
+                if not isinstance(abs_item, dict):
+                    continue
+                pet_name = str(abs_item.get("pet_name") or "").strip()
+                if not pet_name:
+                    continue
+                alert_id = f"pet_absence:{pet_name}"
+                active_absence_ids.add(alert_id)
+                abs_sev = str(abs_item.get("severity") or "watch").casefold()
+                if abs_sev not in ("watch", "alert"):
+                    abs_sev = "watch"
+                hours_since = abs_item.get("hours_since_last_visit")
+                thresh = abs_item.get("threshold_hours")
+                abs_headline = (
+                    f"No visits for {hours_since}h (threshold {thresh}h)"
+                    if hours_since is not None
+                    else f"No recent visits recorded (threshold {thresh}h)"
+                )
+                abs_details = dict(abs_item)
+                existing = self._find_entry(alert_id)
+                if existing is None:
+                    entry = {
+                        "alert_id": alert_id,
+                        "source": "health_absence",
+                        "severity": abs_sev,
+                        "status": "active",
+                        "opened_at": now_iso,
+                        "last_seen_at": now_iso,
+                        "resolved_at": None,
+                        "pets": [pet_name],
+                        "headline": abs_headline,
+                        "notified_services": list(notified),
+                        "details": abs_details,
+                    }
+                    self._entries.insert(0, entry)
+                    self._fire_alert_event("opened", entry)
+                    changed = True
+                    opened += 1
+                else:
+                    prev_details = (
+                        existing.get("details")
+                        if isinstance(existing.get("details"), dict)
+                        else {}
+                    )
+                    was_dismissed = bool(prev_details.get("dismissed")) and abs_sev != "alert"
+                    if was_dismissed:
+                        abs_details["dismissed"] = True
+                        if prev_details.get("dismiss_reason"):
+                            abs_details["dismiss_reason"] = prev_details["dismiss_reason"]
+                    elif existing.get("status") != "active":
+                        existing["status"] = "active"
+                        existing["resolved_at"] = None
+                        self._fire_alert_event("opened", existing)
+                        changed = True
+                        opened += 1
+                    if existing.get("severity") != abs_sev:
+                        existing["severity"] = abs_sev
+                        changed = True
+                    if existing.get("headline") != abs_headline:
+                        existing["headline"] = abs_headline
+                        changed = True
+                    if prev_details != abs_details:
+                        changed = True
+                    existing["last_seen_at"] = now_iso
+                    existing["details"] = abs_details
+
+            for item in self._entries:
+                if (
+                    item.get("source") == "health_absence"
+                    and item.get("status") == "active"
+                    and item.get("alert_id") not in active_absence_ids
+                ):
+                    item["status"] = "resolved"
+                    item["resolved_at"] = now_iso
+                    self._fire_alert_event("resolved", item)
+                    changed = True
+                    resolved += 1
+
+            # 4. Sync weight drift alerts per cat
+            active_drift_ids: set[str] = set()
+            for drift_item in report.get("weight_drift_alerts") or []:
+                if not isinstance(drift_item, dict):
+                    continue
+                pet_name = str(drift_item.get("pet_name") or "").strip()
+                if not pet_name:
+                    continue
+                alert_id = f"pet_weight_drift:{pet_name}"
+                active_drift_ids.add(alert_id)
+                pct_val = drift_item.get("weight_drift_pct")
+                delta_val = drift_item.get("weight_delta_lbs")
+                drift_headline = (
+                    f"Weight drift {float(pct_val):+.1f}% ({float(delta_val):+.2f} lb vs baseline)"
+                    if isinstance(pct_val, (int, float)) and isinstance(delta_val, (int, float))
+                    else "Weight drift detected vs baseline"
+                )
+                drift_details = dict(drift_item)
+                existing = self._find_entry(alert_id)
+                if existing is None:
+                    entry = {
+                        "alert_id": alert_id,
+                        "source": "health_weight_drift",
+                        "severity": "watch",
+                        "status": "active",
+                        "opened_at": now_iso,
+                        "last_seen_at": now_iso,
+                        "resolved_at": None,
+                        "pets": [pet_name],
+                        "headline": drift_headline,
+                        "notified_services": list(notified),
+                        "details": drift_details,
+                    }
+                    self._entries.insert(0, entry)
+                    self._fire_alert_event("opened", entry)
+                    changed = True
+                    opened += 1
+                else:
+                    prev_details = (
+                        existing.get("details")
+                        if isinstance(existing.get("details"), dict)
+                        else {}
+                    )
+                    was_dismissed = bool(prev_details.get("dismissed"))
+                    if was_dismissed:
+                        drift_details["dismissed"] = True
+                        if prev_details.get("dismiss_reason"):
+                            drift_details["dismiss_reason"] = prev_details["dismiss_reason"]
+                    elif existing.get("status") != "active":
+                        existing["status"] = "active"
+                        existing["resolved_at"] = None
+                        self._fire_alert_event("opened", existing)
+                        changed = True
+                        opened += 1
+                    if existing.get("headline") != drift_headline:
+                        existing["headline"] = drift_headline
+                        changed = True
+                    if prev_details != drift_details:
+                        changed = True
+                    existing["last_seen_at"] = now_iso
+                    existing["details"] = drift_details
+
+            for item in self._entries:
+                if (
+                    item.get("source") == "health_weight_drift"
+                    and item.get("status") == "active"
+                    and item.get("alert_id") not in active_drift_ids
+                ):
+                    item["status"] = "resolved"
+                    item["resolved_at"] = now_iso
+                    self._fire_alert_event("resolved", item)
+                    changed = True
+                    resolved += 1
+
         if changed:
             await self.async_save()
 
@@ -442,7 +606,7 @@ class AlertHistoryManager:
             existing_details["snapshots"] = list(new_snaps)
             existing_details["snapshot_url"] = decision.get("snapshot_url") or new_snaps[0].get("url")
             changed = True
-        if existing.get("status") != "active":
+        if existing.get("status") != "active" and not existing_details.get("dismissed"):
             existing["status"] = "active"
             existing["resolved_at"] = None
             self._fire_alert_event("opened", existing)
@@ -483,6 +647,66 @@ class AlertHistoryManager:
         if updated:
             await self.async_save()
         return updated
+
+    async def async_attach_clip_url_by_event_id(
+        self, event_id: str, clip_url: str
+    ) -> int:
+        """Attach a cached MP4 clip URL onto matching alert records."""
+        clean_id = (event_id or "").strip()
+        clean_url = (clip_url or "").strip()
+        if not clean_id or not clean_url:
+            return 0
+        updated = 0
+        for item in self._entries:
+            details = item.get("details")
+            if not isinstance(details, dict):
+                continue
+            eid = str(details.get("event_id") or details.get("latest_event_id") or "").strip()
+            if eid != clean_id:
+                continue
+            if details.get("clip_url") == clean_url:
+                continue
+            details["clip_url"] = clean_url
+            updated += 1
+        if updated:
+            await self.async_save()
+        return updated
+
+    async def async_resolve_alert(
+        self,
+        alert_id: str,
+        *,
+        reason: str | None = None,
+        dismissed: bool = True,
+        now: datetime | None = None,
+    ) -> bool:
+        """Manually dismiss/resolve any alert by alert_id."""
+        clean_id = (alert_id or "").strip()
+        if not clean_id:
+            return False
+        existing = self._find_entry(clean_id)
+        if existing is None:
+            return False
+        details = existing.setdefault("details", {})
+        if not isinstance(details, dict):
+            details = {}
+            existing["details"] = details
+        changed = False
+        if dismissed and not details.get("dismissed"):
+            details["dismissed"] = True
+            changed = True
+        if isinstance(reason, str) and reason.strip() and details.get("dismiss_reason") != reason.strip():
+            details["dismiss_reason"] = reason.strip()
+            changed = True
+        if existing.get("status") != "resolved":
+            now_dt = parse_timestamp(now) or datetime.now(timezone.utc)
+            existing["status"] = "resolved"
+            existing["resolved_at"] = now_dt.isoformat()
+            self._fire_alert_event("resolved", existing)
+            changed = True
+        if changed:
+            await self.async_save()
+        return True
 
     async def async_resolve_pet_id_review(
         self,

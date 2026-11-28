@@ -176,6 +176,38 @@ class TestFrontendCards(unittest.TestCase):
             self.assertIn("cards", parsed)
             self.assertGreaterEqual(len(parsed["cards"]), 2)
 
+        overview_path = dashboards_dir / "whisker_pet_overview.yaml"
+        self.assertTrue(overview_path.is_file(), "Missing dashboard template whisker_pet_overview.yaml")
+        overview_text = overview_path.read_text(encoding="utf-8")
+        self.assertIn("custom:whisker-pet-overview-card", overview_text)
+        overview_parsed = yaml.safe_load(overview_text)
+        self.assertIsInstance(overview_parsed, dict)
+        self.assertIn("views", overview_parsed)
+        self.assertGreaterEqual(len(overview_parsed["views"][0]["cards"]), 3)
+
+    def test_frontend_js_defines_v090_cards_and_actions(self) -> None:
+        js = (
+            ROOT
+            / "custom_components"
+            / "ha_whisker_pet_id"
+            / "frontend"
+            / "ha-whisker-pet-id-cards.js"
+        ).read_text(encoding="utf-8")
+        for marker in (
+            'CARD_VERSION = "0.9.0"',
+            "whisker-health-archive-card",
+            "whisker-auto-pet-id-card",
+            "whisker-pet-overview-card",
+            "getConfigForm()",
+            "lightbox-backdrop",
+            "prepare_visit_clip",
+            "resolve_alert",
+            "generate_health_summary",
+            "health_absence",
+            "health_weight_drift",
+        ):
+            self.assertIn(marker, js)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,12 +13,14 @@ from homeassistant.exceptions import HomeAssistantError
 
 from .api import parse_timestamp
 from .const import (
+    DEFAULT_ABSENCE_ALERT_HOURS,
     DEFAULT_AI_TASK_ENTITY,
     DEFAULT_CLUSTER_MIN_VISITS,
     DEFAULT_CLUSTER_WINDOW_MINUTES,
     DEFAULT_HEALTH_WINDOW_HOURS,
     DEFAULT_LONG_VISIT_SECONDS,
     DEFAULT_SHORT_VISIT_SECONDS,
+    DEFAULT_WEIGHT_DRIFT_PCT,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -108,6 +110,8 @@ def build_health_context(
     window_hours: int = DEFAULT_HEALTH_WINDOW_HOURS,
     cluster_window_minutes: int = DEFAULT_CLUSTER_WINDOW_MINUTES,
     cluster_min_visits: int = DEFAULT_CLUSTER_MIN_VISITS,
+    absence_alert_hours: int = DEFAULT_ABSENCE_ALERT_HOURS,
+    weight_drift_pct: float = DEFAULT_WEIGHT_DRIFT_PCT,
     baseline_overrides: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Aggregate normalized LR5 PET_VISIT records into per-pet and household metrics."""
@@ -145,6 +149,7 @@ def build_health_context(
             pet_baselines[name] = round(float(est), 2) if isinstance(est, (int, float)) else None
         pet_ids[name] = pet.get("pet_id")
 
+    latest_visit_by_pet: dict[str, datetime] = {}
     window_visits: list[dict[str, Any]] = []
     unassigned_visits: list[dict[str, Any]] = []
     suspected_redirected_in: dict[str, int] = {name: 0 for name in ordered_pet_names}
@@ -153,11 +158,17 @@ def build_health_context(
         if visit.get("type") not in ("PET_VISIT", "", None):
             continue
         dt = parse_timestamp(visit.get("timestamp") or visit.get("local_time"))
-        if dt is None or dt < cutoff_window:
+        if dt is None:
+            continue
+        assigned = [str(p) for p in (visit.get("assigned_pets") or []) if p]
+        for name in assigned:
+            prev_dt = latest_visit_by_pet.get(name)
+            if prev_dt is None or dt > prev_dt:
+                latest_visit_by_pet[name] = dt
+        if dt < cutoff_window:
             continue
         window_visits.append(visit)
 
-        assigned = [str(p) for p in (visit.get("assigned_pets") or []) if p]
         flags = _effective_flags(visit)
         closest = visit.get("closest_pets_by_weight") or []
 
@@ -189,6 +200,8 @@ def build_health_context(
 
     per_pet_stats: dict[str, dict[str, Any]] = {}
     all_clusters: list[dict[str, Any]] = []
+    absence_alerts: list[dict[str, Any]] = []
+    weight_drift_alerts: list[dict[str, Any]] = []
 
     for name in ordered_pet_names:
         items = per_pet_visits.get(name, [])
@@ -253,15 +266,78 @@ def build_health_context(
         short_count = sum(1 for d in durations if d <= DEFAULT_SHORT_VISIT_SECONDS)
         long_count = sum(1 for d in durations if d >= DEFAULT_LONG_VISIT_SECONDS)
 
+        baseline_wt = pet_baselines.get(name)
+        avg_wt = round(sum(weights) / len(weights), 2) if weights else None
+        weight_delta = (
+            round(avg_wt - baseline_wt, 2)
+            if avg_wt is not None and baseline_wt is not None
+            else None
+        )
+        drift_pct_actual = (
+            round(((avg_wt - baseline_wt) / baseline_wt) * 100.0, 1)
+            if len(weights) >= 3 and avg_wt is not None and baseline_wt and baseline_wt > 0
+            else None
+        )
+        has_weight_drift = bool(
+            weight_drift_pct > 0
+            and drift_pct_actual is not None
+            and abs(drift_pct_actual) >= float(weight_drift_pct)
+        )
+        if has_weight_drift:
+            weight_drift_alerts.append(
+                {
+                    "pet_name": name,
+                    "baseline_weight_lbs": baseline_wt,
+                    "avg_weight_lbs": avg_wt,
+                    "weight_delta_lbs": weight_delta,
+                    "weight_drift_pct": drift_pct_actual,
+                    "threshold_pct": float(weight_drift_pct),
+                }
+            )
+
+        last_dt = latest_visit_by_pet.get(name)
+        last_visit_iso = last_dt.astimezone(tz_info).isoformat() if last_dt is not None else None
+        hours_since = (
+            round(max(0.0, (now_utc - last_dt).total_seconds() / 3600.0), 1)
+            if last_dt is not None
+            else None
+        )
+        has_absence = bool(
+            absence_alert_hours > 0
+            and len(window_visits) > 0
+            and (hours_since is None or hours_since >= float(absence_alert_hours))
+        )
+        if has_absence:
+            abs_sev = (
+                "alert"
+                if hours_since is None or hours_since >= float(absence_alert_hours) * 1.5
+                else "watch"
+            )
+            absence_alerts.append(
+                {
+                    "pet_name": name,
+                    "last_visit_at": last_visit_iso,
+                    "hours_since_last_visit": hours_since,
+                    "threshold_hours": int(absence_alert_hours),
+                    "severity": abs_sev,
+                }
+            )
+
         per_pet_stats[name] = {
             "pet_id": pet_ids.get(name),
             "pet_name": name,
-            "baseline_weight_lbs": pet_baselines.get(name),
-            "avg_weight_lbs": round(sum(weights) / len(weights), 2) if weights else None,
+            "baseline_weight_lbs": baseline_wt,
+            "avg_weight_lbs": avg_wt,
+            "weight_delta_lbs": weight_delta,
+            "weight_drift_pct": drift_pct_actual,
+            "weight_drift_alert": has_weight_drift,
             "min_weight_lbs": round(min(weights), 2) if weights else None,
             "max_weight_lbs": round(max(weights), 2) if weights else None,
             "visits_window": len(items),
             "visits_24h": visits_24h,
+            "last_visit_at": last_visit_iso,
+            "hours_since_last_visit": hours_since,
+            "absence_alert": has_absence,
             "urine_count": urine_count,
             "feces_count": feces_count,
             "zero_waste_count": zero_waste_count,
@@ -310,11 +386,15 @@ def build_health_context(
         "window_hours": window_hours,
         "cluster_window_minutes": cluster_window_minutes,
         "cluster_min_visits": cluster_min_visits,
+        "absence_alert_hours": int(absence_alert_hours),
+        "weight_drift_pct": float(weight_drift_pct),
         "total_visits": len(window_visits),
         "unassigned_count": len(unassigned_visits),
         "flagged_visits_count": len(flagged_window),
         "clusters_detected": len(all_clusters),
         "clusters": all_clusters,
+        "absence_alerts": absence_alerts,
+        "weight_drift_alerts": weight_drift_alerts,
         "pets": per_pet_stats,
         "recent_visits_sample": notable_events,
     }
@@ -325,7 +405,7 @@ def build_fallback_health_summary(
     *,
     ai_error: str | None = None,
 ) -> dict[str, Any]:
-    """Build a deterministic structured health summary when Gemini is skipped or unavailable."""
+    """Build a deterministic structured health summary when AI Task is skipped or unavailable."""
     pets_ctx: dict[str, dict[str, Any]] = context.get("pets", {})
     per_pet_out: dict[str, dict[str, Any]] = {}
     watch_pets: list[str] = []
@@ -353,10 +433,29 @@ def build_fallback_health_summary(
                 f"{stats['weight_mismatch_count']} visits flagged as Pet ID weight_mismatch"
             )
 
-        if stats.get("visits_window", 0) == 0:
+        if stats.get("absence_alert"):
+            hours_since = stats.get("hours_since_last_visit")
+            thresh = context.get("absence_alert_hours", DEFAULT_ABSENCE_ALERT_HOURS)
+            if hours_since is None or (thresh and hours_since >= thresh * 1.5):
+                status = "alert"
+            elif _STATUS_RANK[status] < 1:
+                status = "watch"
+            if hours_since is not None:
+                reasons.append(f"No visits for {hours_since}h (threshold {thresh}h)")
+            else:
+                reasons.append(f"0 recorded visits in recent history (threshold {thresh}h)")
+        elif stats.get("visits_window", 0) == 0 and context.get("total_visits", 0) > 0:
             if _STATUS_RANK[status] < 1:
                 status = "watch"
             reasons.append(f"0 recorded visits in last {context['window_hours']}h")
+
+        if stats.get("weight_drift_alert"):
+            if _STATUS_RANK[status] < 1:
+                status = "watch"
+            reasons.append(
+                f"Weight drift {stats.get('weight_drift_pct'):+.1f}% "
+                f"({stats.get('weight_delta_lbs'):+.2f} lb vs baseline)"
+            )
 
         if status == "alert":
             alert_pets.append(name)
@@ -390,9 +489,9 @@ def build_fallback_health_summary(
 
     flagged_names = alert_pets + [p for p in watch_pets if p not in alert_pets]
     if alert_pets:
-        headline = f"Alert: visit clustering/anomaly flagged for {', '.join(alert_pets)}."
+        headline = f"Alert: visit clustering/absence/anomaly flagged for {', '.join(alert_pets)}."
     elif watch_pets:
-        headline = f"Watch: review activity/Pet IDs for {', '.join(watch_pets)}."
+        headline = f"Watch: review activity/weights/Pet IDs for {', '.join(watch_pets)}."
     elif context.get("flagged_visits_count", 0) > 0:
         headline = f"{context['total_visits']} visits in {context['window_hours']}h ({context['flagged_visits_count']} Pet ID flags)."
     else:
@@ -410,7 +509,7 @@ def build_fallback_health_summary(
             f"\n_Pet ID note: {context['flagged_visits_count']} flagged / {context['unassigned_count']} unassigned visits in window._"
         )
     if ai_error:
-        lines.append(f"_Gemini AI Task fallback active: {ai_error}_")
+        lines.append(f"_AI Task fallback active: {ai_error}_")
     lines.append("_Informational trend summary only; not a veterinary diagnosis._")
 
     alert_msg = ""
@@ -438,10 +537,14 @@ def _build_gemini_instructions(context: dict[str, Any]) -> str:
         "window_hours": context["window_hours"],
         "timezone": context["timezone"],
         "cluster_rule": f">={context['cluster_min_visits']} visits within {context['cluster_window_minutes']} minutes",
+        "absence_rule_hours": context.get("absence_alert_hours"),
+        "weight_drift_rule_pct": context.get("weight_drift_pct"),
         "total_visits": context["total_visits"],
         "unassigned_count": context["unassigned_count"],
         "flagged_visits_count": context["flagged_visits_count"],
         "clusters": context["clusters"],
+        "absence_alerts": context.get("absence_alerts", []),
+        "weight_drift_alerts": context.get("weight_drift_alerts", []),
         "pets": {
             name: {
                 key: val
@@ -454,13 +557,13 @@ def _build_gemini_instructions(context: dict[str, Any]) -> str:
     }
     return (
         "You are analyzing multi-cat Litter-Robot telemetry for a veterinary wellness summary.\n"
-        "Review the per-cat counts, weights, durations, waste types, repeat-visit clusters, and recent sample below.\n"
+        "Review the per-cat counts, weights, durations, waste types, repeat-visit clusters, absence_alerts, weight_drift_alerts, and recent sample below.\n"
         "Important Pet ID caveat: if a visit carries 'weight_mismatch' and 'closest_pet' points to a different cat "
         "(for example when the recorded scale weight closely matches a different cat's baseline than the currently assigned cat), note that those clustered visits likely belong to "
         "the weight-matched cat and mention that Pet ID reassignment is needed.\n"
         "Do NOT flag a pet for weight mismatch or Pet ID reassignment when its weight_mismatch_count is 0 and suspected_redirected_visits is 0.\n"
-        "Set overall_status to 'alert' when urinary clustering/straining or acute behavioral shifts appear, 'watch' for mild "
-        "elevations, missing-visit gaps, or frequent Pet ID mismatches, and 'normal' otherwise.\n"
+        "Set overall_status to 'alert' when urinary clustering/straining, severe absence, or acute behavioral shifts appear, 'watch' for mild "
+        "elevations, missing-visit gaps, weight drift, or frequent Pet ID mismatches, and 'normal' otherwise.\n"
         "In pet_summaries_json, return a valid JSON object mapping EVERY pet name in `pets` to "
         '{"status": "normal|watch|alert", "summary": "short 1-2 sentence assessment"}.\n'
         "In alert_pets, return a comma-separated list of pet names needing watch/alert attention, or 'none'.\n"
@@ -644,9 +747,24 @@ async def async_send_health_notifications(
     title: str,
     message: str,
     tag: str = "whisker_pet_health",
+    image_url: str | None = None,
+    click_url: str | None = None,
+    actions: list[dict[str, str]] | None = None,
 ) -> list[str]:
     """Dispatch notifications to configured Home Assistant notify services."""
     sent_to: list[str] = []
+    data: dict[str, Any] = {"tag": tag}
+    clean_img = (image_url or "").strip() if isinstance(image_url, str) else ""
+    clean_url = (click_url or "").strip() if isinstance(click_url, str) else ""
+    if clean_img:
+        data["image"] = clean_img
+        data["attachment"] = {"url": clean_img}
+    if clean_url:
+        data["url"] = clean_url
+        data["clickAction"] = clean_url
+    if actions:
+        data["actions"] = list(actions)
+
     for domain, service in parse_notify_targets(notify_target):
         if not hass.services.has_service(domain, service):
             _LOGGER.warning("Configured notify service %s.%s not found", domain, service)
@@ -658,7 +776,7 @@ async def async_send_health_notifications(
                 {
                     "title": title,
                     "message": message,
-                    "data": {"tag": tag},
+                    "data": dict(data),
                 },
                 blocking=True,
             )

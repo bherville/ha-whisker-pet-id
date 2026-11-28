@@ -28,11 +28,14 @@
           "robot": "Litter-Robot 5 unit (leave empty to auto-select sole unit)",
           "ai_task_entity": "AI Task entity (any provider)",
           "notify_service": "Notify service target (comma-separated, e.g. notify.mobile_app_phone)",
+          "dashboard_path": "Dashboard path for rich push notifications (e.g. /pet-health/overview)",
           "snapshot_camera_entity": "Troubleshooting snapshot camera entity (optional room camera)",
           "snapshot_max_files": "Snapshot history limit (max local JPEG files)",
           "min_valid_weight_lbs": "Minimum valid cat weight (lb)",
           "max_valid_weight_lbs": "Maximum valid cat weight (lb)",
           "weight_mismatch_lbs": "Weight mismatch threshold (lb)",
+          "absence_alert_hours": "Hours without a visit before absence alert (0 disables)",
+          "weight_drift_pct": "Weight drift percentage vs baseline to flag (0 disables)",
           "auto_pet_id_mode": "Auto Pet ID verification mode (off, dry_run, auto_reassign)",
           "enable_hybrid_fast_path": "Enable 0-token hybrid weight fast-path for unambiguous cats",
           "video_escalation": "AI clip inspection mode (thumbnail_only or thumbnail_then_video)",
@@ -216,6 +219,10 @@
           "name": "Notify Service Target",
           "description": "Home Assistant notify service name(s), comma-separated (e.g. notify.mobile_app_phone)."
         },
+        "dashboard_path": {
+          "name": "Dashboard Path (Rich Notification Link)",
+          "description": "Optional relative Home Assistant dashboard path opened when tapping a mobile push notification (e.g. /pet-health/overview)."
+        },
         "min_valid_weight_lbs": {
           "name": "Minimum Valid Cat Weight (lb)",
           "description": "Readings below this weight are treated as scale anomalies or partial entries."
@@ -227,6 +234,14 @@
         "weight_mismatch_lbs": {
           "name": "Weight Mismatch Threshold (lb)",
           "description": "Difference from a cat's baseline weight before flagging a visit as a mismatch."
+        },
+        "absence_alert_hours": {
+          "name": "Absence Alert Threshold (Hours)",
+          "description": "Hours without a recorded visit before flagging an absence alert (0 disables)."
+        },
+        "weight_drift_pct": {
+          "name": "Weight Drift Threshold (%)",
+          "description": "Percentage shift between recent average weight and clean baseline to flag a trend alert (0 disables)."
         },
         "enable_daily_summary": {
           "name": "Enable Daily Summary",
@@ -381,6 +396,34 @@
         "refresh_summary": {
           "name": "Refresh Health Summary",
           "description": "Re-run the AI health summary afterward so resolved issues clear from Active Alerts."
+        },
+        "robot": {
+          "name": "Robot",
+          "description": "Optional Litter-Robot 5 name or serial."
+        }
+      }
+    },
+    "resolve_alert": {
+      "name": "Dismiss / Resolve Alert",
+      "description": "Manually dismiss or resolve an active alert in the Pet Health & Alert Archive.",
+      "fields": {
+        "alert_id": {
+          "name": "Alert ID",
+          "description": "The alert_id to mark resolved (e.g. pet_id_review:evt-12345)."
+        },
+        "reason": {
+          "name": "Resolution Note",
+          "description": "Optional dismissal note recorded in alert details."
+        }
+      }
+    },
+    "prepare_visit_clip": {
+      "name": "Prepare Visit Video Clip",
+      "description": "Download and locally cache a visit's MP4 clip chunk for inline dashboard playback.",
+      "fields": {
+        "event_id": {
+          "name": "Event ID",
+          "description": "The PET_VISIT eventId whose LR5 camera clip should be prepared."
         },
         "robot": {
           "name": "Robot",
