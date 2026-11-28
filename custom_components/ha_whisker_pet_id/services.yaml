@@ -507,3 +507,43 @@ get_alert_history:
           min: 1
           max: 200
           mode: box
+
+research_alert:
+  name: Research & Fix Alert with AI
+  description: Trigger deeper AI Vision inspection (including MP4 video escalation) and refresh the household health summary for an active alert.
+  fields:
+    alert_id:
+      name: Alert ID
+      description: Optional alert_id from the Pet Health & Alert Archive to research.
+      required: false
+      example: "pet_id_review:evt-12345"
+      selector:
+        text:
+    event_id:
+      name: Event ID
+      description: Optional PET_VISIT eventId associated with the alert.
+      required: false
+      example: "evt-12345"
+      selector:
+        text:
+    pet:
+      name: Pet Name
+      description: Optional pet name associated with the alert (e.g. Luna).
+      required: false
+      example: "Luna"
+      selector:
+        text:
+    refresh_summary:
+      name: Refresh Health Summary
+      description: Re-run the AI health summary afterward so resolved issues clear from Active Alerts.
+      required: false
+      default: true
+      selector:
+        boolean:
+    robot:
+      name: Robot
+      description: Optional Litter-Robot 5 name or serial.
+      required: false
+      example: "Laundry Room"
+      selector:
+        text:

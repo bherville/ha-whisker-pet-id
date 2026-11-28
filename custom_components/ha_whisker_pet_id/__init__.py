@@ -67,6 +67,7 @@ from .const import (
     SERVICE_GET_PETS,
     SERVICE_LIST_VISITS,
     SERVICE_REASSIGN_VISIT,
+    SERVICE_RESEARCH_ALERT,
     SERVICE_VERIFY_VISITS_WITH_AI,
     VIDEO_ESCALATION_MODES,
 )
@@ -194,6 +195,16 @@ GET_ALERT_HISTORY_SCHEMA = vol.Schema(
         vol.Optional("source"): vol.In(ALERT_SOURCES),
         vol.Optional("active_only", default=False): cv.boolean,
         vol.Optional("limit", default=50): vol.All(vol.Coerce(int), vol.Range(min=1, max=200)),
+    }
+)
+
+RESEARCH_ALERT_SCHEMA = vol.Schema(
+    {
+        vol.Optional("alert_id"): cv.string,
+        vol.Optional("event_id"): cv.string,
+        vol.Optional("pet"): cv.string,
+        vol.Optional("refresh_summary", default=True): cv.boolean,
+        vol.Optional("robot"): cv.string,
     }
 )
 
@@ -358,6 +369,87 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             limit=int(call.data.get("limit", 50)),
         )
 
+    async def handle_research_alert(call: ServiceCall) -> ServiceResponse:
+        diag_list, health_list = _iter_coordinators(hass)
+        if not diag_list:
+            raise HomeAssistantError(
+                "HA Whisker Pet ID is not configured yet. Add the integration first."
+            )
+        diag_coord = diag_list[0]
+        alert_id = str(call.data.get("alert_id") or "").strip() or None
+        target_event_id = str(call.data.get("event_id") or "").strip() or None
+        pet_name = str(call.data.get("pet") or "").strip() or None
+        robot_arg = call.data.get("robot")
+
+        if not target_event_id and alert_id:
+            for hist in _iter_alert_histories(hass):
+                for entry_item in hist.query(limit=200).get("alerts", []):
+                    if entry_item.get("alert_id") == alert_id:
+                        entry_details = entry_item.get("details") or {}
+                        found_eid = (
+                            entry_details.get("event_id")
+                            or entry_details.get("latest_event_id")
+                        )
+                        if found_eid:
+                            target_event_id = str(found_eid).strip()
+                            break
+                if target_event_id:
+                    break
+            if not target_event_id and alert_id.startswith("pet_id_review:"):
+                target_event_id = alert_id.split(":", 1)[1].strip() or None
+
+        if target_event_id:
+            try:
+                verify_result = await diag_coord.async_verify_visits_with_ai(
+                    trigger="service",
+                    event_id=target_event_id,
+                    dry_run=False,
+                    force=True,
+                    video_escalation="thumbnail_then_video",
+                    robot_id=robot_arg,
+                )
+            except HomeAssistantError:
+                verify_result = await diag_coord.async_verify_visits_with_ai(
+                    trigger="service",
+                    dry_run=False,
+                    limit=10,
+                    video_escalation="thumbnail_then_video",
+                    retry_unreassigned=True,
+                    robot_id=robot_arg,
+                )
+        else:
+            verify_result = await diag_coord.async_verify_visits_with_ai(
+                trigger="service",
+                dry_run=False,
+                limit=10,
+                video_escalation="thumbnail_then_video",
+                retry_unreassigned=True,
+                robot_id=robot_arg,
+            )
+
+        await diag_coord.async_request_refresh()
+        summary_result: dict[str, Any] | None = None
+        if bool(call.data.get("refresh_summary", True)) and health_list:
+            summary_result = await health_list[0].async_run_health_summary(
+                trigger="service",
+                use_ai=True,
+                notify=False,
+                robot_id=robot_arg,
+            )
+
+        return {
+            "alert_id": alert_id,
+            "event_id": target_event_id,
+            "pet": pet_name,
+            "verification": verify_result,
+            "summary_refreshed": bool(summary_result),
+            "overall_status": (
+                summary_result.get("overall_status")
+                if isinstance(summary_result, dict)
+                else None
+            ),
+        }
+
     hass.services.async_register(
         DOMAIN,
         SERVICE_GET_PETS,
@@ -413,6 +505,13 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         handle_get_alert_history,
         schema=GET_ALERT_HISTORY_SCHEMA,
         supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_RESEARCH_ALERT,
+        handle_research_alert,
+        schema=RESEARCH_ALERT_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
     )
 
     return True

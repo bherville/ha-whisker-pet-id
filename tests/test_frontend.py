@@ -79,6 +79,8 @@ class TestFrontendCards(unittest.TestCase):
         self.assertIn("DEFAULT_FIX_BUTTON_ENTITY", content)
         self.assertIn("button.ha_whisker_pet_id_fix_pet_id_mismatches", content)
         self.assertIn("Fix Mismatches", content)
+        self.assertIn("Research & Fix with AI", content)
+        self.assertIn('callService("ha_whisker_pet_id", "research_alert"', content)
         self.assertIn('callService("button", "press"', content)
         self.assertNotIn("<th>Source</th>", content)
         self.assertIn("window.customCards", content)

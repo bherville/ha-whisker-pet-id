@@ -280,23 +280,29 @@ def build_health_context(
         }
 
     flagged_window = [v for v in window_visits if _effective_flags(v)]
-    notable_events = [
-        {
-            "local_time": v.get("local_time") or v.get("timestamp"),
-            "assigned_pets": v.get("assigned_pets") or [],
-            "weight_lbs": v.get("weight_lbs"),
-            "duration_seconds": v.get("duration_seconds"),
-            "waste_type": v.get("waste_type"),
-            "waste_weight": v.get("waste_weight"),
-            "flags": _effective_flags(v),
-            "closest_pet": (
-                v["closest_pets_by_weight"][0].get("name")
-                if v.get("closest_pets_by_weight")
-                else None
-            ),
-        }
-        for v in window_visits[:35]
-    ]
+    notable_events = []
+    for v in window_visits[:35]:
+        eff_flags = _effective_flags(v)
+        show_closest = (
+            ("weight_mismatch" in eff_flags or "unassigned" in eff_flags)
+            and bool(v.get("closest_pets_by_weight"))
+        )
+        notable_events.append(
+            {
+                "local_time": v.get("local_time") or v.get("timestamp"),
+                "assigned_pets": v.get("assigned_pets") or [],
+                "weight_lbs": v.get("weight_lbs"),
+                "duration_seconds": v.get("duration_seconds"),
+                "waste_type": v.get("waste_type"),
+                "waste_weight": v.get("waste_weight"),
+                "flags": eff_flags,
+                "closest_pet": (
+                    v["closest_pets_by_weight"][0].get("name")
+                    if show_closest
+                    else None
+                ),
+            }
+        )
 
     return {
         "generated_at": now_utc.isoformat(),
@@ -452,6 +458,7 @@ def _build_gemini_instructions(context: dict[str, Any]) -> str:
         "Important Pet ID caveat: if a visit carries 'weight_mismatch' and 'closest_pet' points to a different cat "
         "(for example when the recorded scale weight closely matches a different cat's baseline than the currently assigned cat), note that those clustered visits likely belong to "
         "the weight-matched cat and mention that Pet ID reassignment is needed.\n"
+        "Do NOT flag a pet for weight mismatch or Pet ID reassignment when its weight_mismatch_count is 0 and suspected_redirected_visits is 0.\n"
         "Set overall_status to 'alert' when urinary clustering/straining or acute behavioral shifts appear, 'watch' for mild "
         "elevations, missing-visit gaps, or frequent Pet ID mismatches, and 'normal' otherwise.\n"
         "In pet_summaries_json, return a valid JSON object mapping EVERY pet name in `pets` to "

@@ -344,6 +344,14 @@ class TestCleanBaselinesAndScaleAnomalyFiltering(unittest.TestCase):
         self.assertEqual(ctx["pets"]["Ember"]["suspected_redirected_visits"], 1)
         self.assertEqual(ctx["flagged_visits_count"], 1)
         self.assertEqual(ctx["recent_visits_sample"][1]["flags"], ["weight_mismatch"])
+        self.assertIsNone(ctx["recent_visits_sample"][0]["closest_pet"])
+        self.assertEqual(ctx["recent_visits_sample"][1]["closest_pet"], "Ember")
+
+        prompt = health._build_gemini_instructions(ctx)
+        self.assertIn(
+            "Do NOT flag a pet for weight mismatch or Pet ID reassignment when its weight_mismatch_count is 0 and suspected_redirected_visits is 0.",
+            prompt,
+        )
 
 
 if __name__ == "__main__":

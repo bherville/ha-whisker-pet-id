@@ -1,6 +1,6 @@
 /* Built-in Lovelace cards for HA Whisker Pet ID */
 
-const CARD_VERSION = "0.7.2";
+const CARD_VERSION = "0.8.0";
 
 const DEFAULT_HEALTH_ENTITY = "sensor.ha_whisker_pet_id_health_summary";
 const DEFAULT_HISTORY_ENTITY = "sensor.ha_whisker_pet_id_alert_history";
@@ -427,6 +427,41 @@ const SHARED_STYLES = `
     line-height: 1.4;
     word-break: break-word;
   }
+  .detail-actions {
+    margin-top: 10px;
+    padding-top: 8px;
+    border-top: 1px solid var(--divider-color, rgba(127, 127, 127, 0.16));
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .detail-action-btn {
+    border: 1px solid rgba(3, 169, 244, 0.45);
+    background: rgba(3, 169, 244, 0.12);
+    color: var(--primary-color, #03a9f4);
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 0.74rem;
+    font-weight: 600;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, border-color 0.15s ease;
+  }
+  .detail-action-btn:hover:not(:disabled) {
+    background: rgba(3, 169, 244, 0.24);
+    border-color: var(--primary-color, #03a9f4);
+  }
+  .detail-action-btn:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+  .detail-action-status {
+    font-size: 0.74rem;
+    color: var(--secondary-text-color);
+    word-break: break-word;
+  }
   .inline-weight {
     display: none;
     font-size: 0.75rem;
@@ -628,6 +663,8 @@ class WhiskerHealthArchiveCard extends HTMLElement {
     this._filter = "active";
     this._page = 0;
     this._expandedIds = new Set();
+    this._researchingKey = null;
+    this._researchFeedback = new Map();
     this._lastSig = "";
   }
 
@@ -742,7 +779,7 @@ class WhiskerHealthArchiveCard extends HTMLElement {
     return sev === "watch" ? "watch" : "active";
   }
 
-  _renderAlertDetailsHtml(item) {
+  _renderAlertDetailsHtml(item, alertKey = "") {
     const fields = [];
     const addField = (label, value) => {
       if (value === null || value === undefined || value === "") return;
@@ -872,11 +909,63 @@ class WhiskerHealthArchiveCard extends HTMLElement {
       : "";
     const snapsHtml = renderSnapshotsHtml(details.snapshots, details.snapshot_url);
 
+    let actionsHtml = "";
+    const isActive = String(item?.status || "").toLowerCase() === "active";
+    if (isActive) {
+      const eventId = String(details.event_id || details.latest_event_id || "");
+      const petName =
+        Array.isArray(item?.pets) && item.pets.length === 1 ? String(item.pets[0]) : "";
+      const isBusy = this._researchingKey !== null;
+      const isThisBusy = this._researchingKey === alertKey;
+      const feedback = this._researchFeedback.get(alertKey) || "";
+      actionsHtml = `
+        <div class="detail-actions">
+          <button
+            class="detail-action-btn"
+            type="button"
+            data-research-key="${escapeHtml(alertKey)}"
+            data-alert-id="${escapeHtml(item?.alert_id || "")}"
+            data-event-id="${escapeHtml(eventId)}"
+            data-pet="${escapeHtml(petName)}"
+            ${isBusy ? "disabled" : ""}
+          >
+            ${isThisBusy ? "Researching with AI..." : "Research & Fix with AI"}
+          </button>
+          ${feedback ? `<span class="detail-action-status">${escapeHtml(feedback)}</span>` : ""}
+        </div>
+      `;
+    }
+
     return `
       <div class="detail-grid">${fields.join("")}</div>
       ${noteHtml}
       ${snapsHtml}
+      ${actionsHtml}
     `;
+  }
+
+  async _triggerAlertResearch(dataset) {
+    if (!this._hass || this._researchingKey !== null) return;
+    const researchKey = String(dataset?.researchKey || "");
+    if (!researchKey) return;
+    const payload = { refresh_summary: true };
+    if (dataset?.alertId) payload.alert_id = dataset.alertId;
+    if (dataset?.eventId) payload.event_id = dataset.eventId;
+    if (dataset?.pet) payload.pet = dataset.pet;
+
+    this._researchingKey = researchKey;
+    this._researchFeedback.set(researchKey, "Running deep AI video & telemetry check...");
+    this._render();
+    try {
+      await this._hass.callService("ha_whisker_pet_id", "research_alert", payload);
+      this._researchFeedback.set(researchKey, "AI research completed; archive refreshed.");
+    } catch (err) {
+      const msg = err?.message ? String(err.message) : "Unable to run AI research.";
+      this._researchFeedback.set(researchKey, `Error: ${msg}`);
+    } finally {
+      this._researchingKey = null;
+      this._render();
+    }
   }
 
   _toggleRow(alertKey) {
@@ -1029,7 +1118,7 @@ class WhiskerHealthArchiveCard extends HTMLElement {
               </tr>
             `;
             const detailRow = isExpanded
-              ? `<tr class="detail-row"><td colspan="4">${this._renderAlertDetailsHtml(item)}</td></tr>`
+              ? `<tr class="detail-row"><td colspan="4">${this._renderAlertDetailsHtml(item, alertKey)}</td></tr>`
               : "";
             return mainRow + detailRow;
           })
@@ -1124,6 +1213,13 @@ class WhiskerHealthArchiveCard extends HTMLElement {
           this._page += 1;
           this._render();
         }
+      });
+    });
+
+    this.shadowRoot.querySelectorAll("button.detail-action-btn").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        this._triggerAlertResearch(btn.dataset);
       });
     });
   }

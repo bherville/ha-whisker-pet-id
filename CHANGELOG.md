@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.8.0 - 2026-11-28
+
+- **Inline AI Alert Research & Fix:** Added `ha_whisker_pet_id.research_alert` and an inline **Research & Fix with AI** button inside active alert drawers on **Pet Health & Alert Archive** (`custom:whisker-health-archive-card`) to trigger deeper video/thumbnail verification (`thumbnail_then_video`, `force=true`) and refresh health status on demand.
+- **Eliminated False Mismatch Watch Alerts:** Scoped `closest_pet` in `recent_visits_sample` (`health.py`) strictly to visits with active `weight_mismatch` or `unassigned` flags and added an explicit AI guardrail against flagging pets when `weight_mismatch_count` and `suspected_redirected_visits` are both zero.
+
 ## 0.7.2 - 2026-11-28
 
 - **Independent Per-Cat Health Alerts:** Removed `household_headline` and household-wide cross-cat cluster/flag counts from individual `pet_health:<cat>` alerts (`alert_history.py` + `ha-whisker-pet-id-cards.js`), scoping each cat's alert details strictly to its own metrics and automatically stripping legacy `household_headline` entries on load.

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "ha_whisker_pet_id"
-INTEGRATION_VERSION = "0.7.2"
+INTEGRATION_VERSION = "0.8.0"
 FRONTEND_SCRIPT_URL = f"/{DOMAIN}/cards.js"
 LITTERROBOT_DOMAIN = "litterrobot"
 
@@ -103,3 +103,4 @@ SERVICE_GENERATE_HEALTH_SUMMARY = "generate_health_summary"
 SERVICE_CONFIGURE_HEALTH = "configure_health"
 SERVICE_VERIFY_VISITS_WITH_AI = "verify_visits_with_ai"
 SERVICE_GET_ALERT_HISTORY = "get_alert_history"
+SERVICE_RESEARCH_ALERT = "research_alert"
