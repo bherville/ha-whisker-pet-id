@@ -194,7 +194,7 @@ class TestFrontendCards(unittest.TestCase):
             / "ha-whisker-pet-id-cards.js"
         ).read_text(encoding="utf-8")
         for marker in (
-            'CARD_VERSION = "0.9.0"',
+            'CARD_VERSION = "0.9.1"',
             "whisker-health-archive-card",
             "whisker-auto-pet-id-card",
             "whisker-pet-overview-card",
@@ -205,6 +205,8 @@ class TestFrontendCards(unittest.TestCase):
             "generate_health_summary",
             "health_absence",
             "health_weight_drift",
+            "no waste",
+            "(24h)",
         ):
             self.assertIn(marker, js)
 

@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.1 - 2026-11-28
+
+- **24-Hour Cat Overview Consistency & Clarity:** Exposed `urine_24h`, `feces_24h`, and `zero_waste_24h` per-cat sensor attributes (`health.py` + `sensor.py`) so all four chips on **Cat Health Overview** (`custom:whisker-pet-overview-card`) measure the same rolling 24-hour window (`<N> visit(s) (24h)`, `💧`, `💩`, `⚠ <N> no waste`), and renamed the zero-waste chip from `empty` to `no waste`.
+
 ## 0.9.0 - 2026-11-28
 
 - **Built-in Cat Overview Grid Card (`custom:whisker-pet-overview-card`):** Auto-discovers all `sensor.ha_whisker_pet_id_*_health_summary` entities and renders circular avatar cards with health rings, weight vs. baseline deltas, 24h visit counts, urine/feces/zero-waste pills, and last-visit recency with zero manual YAML.

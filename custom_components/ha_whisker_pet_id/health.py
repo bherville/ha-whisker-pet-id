@@ -221,6 +221,9 @@ def build_health_context(
             if isinstance(v.get("waste_weight"), (int, float))
         ]
         visits_24h = 0
+        urine_24h = 0
+        feces_24h = 0
+        zero_waste_24h = 0
         urine_count = 0
         feces_count = 0
         zero_waste_count = 0
@@ -229,8 +232,9 @@ def build_health_context(
 
         for v in items:
             dt_utc = parse_timestamp(v.get("timestamp") or v.get("local_time"))
+            in_24h = dt_utc is not None and dt_utc >= cutoff_24h
             if dt_utc is not None:
-                if dt_utc >= cutoff_24h:
+                if in_24h:
                     visits_24h += 1
                 ww = v.get("waste_weight")
                 cluster_inputs.append(
@@ -245,12 +249,18 @@ def build_health_context(
             wtype = str(v.get("waste_type") or "").casefold()
             if wtype == "urine":
                 urine_count += 1
+                if in_24h:
+                    urine_24h += 1
             elif wtype == "feces":
                 feces_count += 1
+                if in_24h:
+                    feces_24h += 1
 
             ww_raw = v.get("waste_weight")
             if ww_raw is None or (isinstance(ww_raw, (int, float)) and float(ww_raw) <= 1.0):
                 zero_waste_count += 1
+                if in_24h:
+                    zero_waste_24h += 1
 
             if "weight_mismatch" in _effective_flags(v):
                 weight_mismatch_count += 1
@@ -335,6 +345,9 @@ def build_health_context(
             "max_weight_lbs": round(max(weights), 2) if weights else None,
             "visits_window": len(items),
             "visits_24h": visits_24h,
+            "urine_24h": urine_24h,
+            "feces_24h": feces_24h,
+            "zero_waste_24h": zero_waste_24h,
             "last_visit_at": last_visit_iso,
             "hours_since_last_visit": hours_since,
             "absence_alert": has_absence,

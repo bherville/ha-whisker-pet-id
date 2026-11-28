@@ -1,6 +1,6 @@
 /* Built-in Lovelace cards for HA Whisker Pet ID */
 
-const CARD_VERSION = "0.9.0";
+const CARD_VERSION = "0.9.1";
 
 const DEFAULT_HEALTH_ENTITY = "sensor.ha_whisker_pet_id_health_summary";
 const DEFAULT_HISTORY_ENTITY = "sensor.ha_whisker_pet_id_alert_history";
@@ -310,9 +310,9 @@ function discoverOverviewPets(hass) {
       weightDriftPct: attrs.weight_drift_pct ?? null,
       weightDriftAlert: Boolean(attrs.weight_drift_alert),
       visitCount24h: Number(attrs.visits_24h ?? attrs.visits_window ?? 0),
-      urineVisits24h: Number(attrs.urine_count ?? 0),
-      fecesVisits24h: Number(attrs.feces_count ?? 0),
-      zeroWaste24h: Number(attrs.zero_waste_count ?? 0),
+      urineVisits24h: Number(attrs.urine_24h ?? attrs.urine_count ?? 0),
+      fecesVisits24h: Number(attrs.feces_24h ?? attrs.feces_count ?? 0),
+      zeroWaste24h: Number(attrs.zero_waste_24h ?? attrs.zero_waste_count ?? 0),
       lastVisitAt: attrs.last_visit_at || "",
       hoursSinceLastVisit: attrs.hours_since_last_visit ?? null,
       absenceAlert: Boolean(attrs.absence_alert),
@@ -2701,7 +2701,7 @@ class WhiskerPetOverviewCard extends HTMLElement {
         }
         const emptyChipHtml =
           pet.zeroWaste24h > 0
-            ? `<span class="pet-chip warn">⚠ ${pet.zeroWaste24h} empty</span>`
+            ? `<span class="pet-chip warn" title="Visits in the last 24h with ≤ 1g waste recorded">⚠ ${pet.zeroWaste24h} no waste</span>`
             : "";
         const recency = formatRelativeAge(pet.lastVisitAt);
         const summaryNote =
@@ -2731,9 +2731,9 @@ class WhiskerPetOverviewCard extends HTMLElement {
               ${deltaHtml}
             </div>
             <div class="pet-chips">
-              <span class="pet-chip">${pet.visitCount24h} visits</span>
-              <span class="pet-chip">💧 ${pet.urineVisits24h}</span>
-              <span class="pet-chip">💩 ${pet.fecesVisits24h}</span>
+              <span class="pet-chip" title="Visits in the last 24h">${pet.visitCount24h} visit${pet.visitCount24h === 1 ? "" : "s"} (24h)</span>
+              <span class="pet-chip" title="Urine visits (24h)">💧 ${pet.urineVisits24h}</span>
+              <span class="pet-chip" title="Feces visits (24h)">💩 ${pet.fecesVisits24h}</span>
               ${emptyChipHtml}
             </div>
             <div class="pet-footer-note ${pet.absenceAlert ? "absent" : ""}">
