@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 import json
 import logging
+import time
 from typing import Any
 from zoneinfo import ZoneInfo
 
@@ -664,16 +665,38 @@ async def async_generate_ai_health_summary(
     *,
     ai_task_entity: str = DEFAULT_AI_TASK_ENTITY,
     use_ai: bool = True,
+    ai_log: Any = None,
+    trigger: str = "",
 ) -> dict[str, Any]:
     """Generate a structured health summary using Home Assistant's ai_task or fallback."""
     target_entity = (ai_task_entity or "").strip()
     if not use_ai or not target_entity:
+        if use_ai and ai_log is not None:
+            await ai_log.async_log(
+                category="health_summary",
+                level="warning",
+                title="AI Health Summary skipped (no AI Task entity)",
+                summary="Using deterministic summary fallback because no AI Task entity is configured.",
+                trigger=trigger,
+                outcome="fallback",
+            )
         return build_fallback_health_summary(context)
 
     if not hass.services.has_service("ai_task", "generate_data"):
+        msg = "Home Assistant ai_task.generate_data service is not available."
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="health_summary",
+                level="warning",
+                title="AI Health Summary skipped (ai_task unavailable)",
+                summary=msg,
+                trigger=trigger,
+                ai_task_entity=target_entity,
+                outcome="fallback",
+            )
         return build_fallback_health_summary(
             context,
-            ai_error="Home Assistant ai_task.generate_data service is not available.",
+            ai_error=msg,
         )
 
     structure = {
@@ -709,6 +732,8 @@ async def async_generate_ai_health_summary(
         },
     }
 
+    instructions = _build_gemini_instructions(context)
+    t0 = time.monotonic()
     try:
         response = await hass.services.async_call(
             "ai_task",
@@ -716,21 +741,68 @@ async def async_generate_ai_health_summary(
             {
                 "entity_id": target_entity,
                 "task_name": "Whisker Pet Health Summary",
-                "instructions": _build_gemini_instructions(context),
+                "instructions": instructions,
                 "structure": structure,
             },
             blocking=True,
             return_response=True,
         )
         raw_data = response.get("data") if isinstance(response, dict) else response
-        return _parse_gemini_response(raw_data, context)
+        parsed = _parse_gemini_response(raw_data, context)
     except (HomeAssistantError, Exception) as err:
+        duration_ms = int((time.monotonic() - t0) * 1000)
         _LOGGER.warning(
             "Gemini ai_task (%s) failed, using deterministic health fallback: %s",
             target_entity,
             err,
         )
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="health_summary",
+                level="warning",
+                title="AI Health Summary fell back to deterministic",
+                summary=str(err),
+                trigger=trigger,
+                duration_ms=duration_ms,
+                ai_task_entity=target_entity,
+                outcome="fallback",
+                details={
+                    "window_hours": context.get("window_hours"),
+                    "total_visits": context.get("total_visits"),
+                    "flagged_visits_count": context.get("flagged_visits_count"),
+                    "clusters_detected": context.get("clusters_detected"),
+                    "ai_error": str(err),
+                    "prompt_preview": instructions,
+                },
+            )
         return build_fallback_health_summary(context, ai_error=str(err))
+
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    if ai_log is not None:
+        alert_pets = parsed.get("alert_pets") or []
+        status = str(parsed.get("overall_status") or "normal")
+        await ai_log.async_log(
+            category="health_summary",
+            level="success",
+            title=f"AI Health Summary ({status.title()})",
+            summary=str(parsed.get("headline") or ""),
+            trigger=trigger,
+            duration_ms=duration_ms,
+            ai_task_entity=target_entity,
+            pet=", ".join(str(p) for p in alert_pets) if alert_pets else None,
+            outcome=f"{status} ({parsed.get('generation_mode')})",
+            details={
+                "window_hours": context.get("window_hours"),
+                "total_visits": context.get("total_visits"),
+                "flagged_visits_count": context.get("flagged_visits_count"),
+                "clusters_detected": context.get("clusters_detected"),
+                "alert_pets": alert_pets,
+                "generation_mode": parsed.get("generation_mode"),
+                "prompt_preview": instructions,
+                "response_preview": json.dumps(raw_data, default=str),
+            },
+        )
+    return parsed
 
 
 def parse_notify_targets(notify_target: str | None) -> list[tuple[str, str]]:

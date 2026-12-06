@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import voluptuous as vol
@@ -17,6 +18,7 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.typing import ConfigType
 
+from .ai_log import AiActivityLogManager
 from .alert_history import AlertHistoryManager
 from .api import (
     async_get_clip_urls,
@@ -25,6 +27,9 @@ from .api import (
     async_reassign_visit,
 )
 from .const import (
+    AI_LOG_CATEGORIES,
+    AI_LOG_LEVELS,
+    AI_LOG_MAX_ENTRIES,
     ALERT_SEVERITIES,
     ALERT_SOURCES,
     AUTO_PET_ID_CONFIDENCE_LEVELS,
@@ -64,8 +69,10 @@ from .const import (
     DEFAULT_ROBOT,
     DEFAULT_WEIGHT_MISMATCH_LBS,
     DOMAIN,
+    SERVICE_CLEAR_AI_LOGS,
     SERVICE_CONFIGURE_HEALTH,
     SERVICE_GENERATE_HEALTH_SUMMARY,
+    SERVICE_GET_AI_LOGS,
     SERVICE_GET_ALERT_HISTORY,
     SERVICE_GET_CLIP_URLS,
     SERVICE_GET_PETS,
@@ -236,6 +243,25 @@ PREPARE_VISIT_CLIP_SCHEMA = vol.Schema(
     }
 )
 
+GET_AI_LOGS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("category"): vol.In(AI_LOG_CATEGORIES),
+        vol.Optional("level"): vol.In(AI_LOG_LEVELS),
+        vol.Optional("pet"): cv.string,
+        vol.Optional("search"): cv.string,
+        vol.Optional("days"): vol.All(vol.Coerce(int), vol.Range(min=1, max=365)),
+        vol.Optional("limit", default=50): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=AI_LOG_MAX_ENTRIES)
+        ),
+    }
+)
+
+CLEAR_AI_LOGS_SCHEMA = vol.Schema(
+    {
+        vol.Optional("category"): vol.In(AI_LOG_CATEGORIES),
+    }
+)
+
 
 def _iter_coordinators(
     hass: HomeAssistant,
@@ -261,6 +287,16 @@ def _iter_alert_histories(hass: HomeAssistant) -> list[AlertHistoryManager]:
         ):
             histories.append(item["alert_history"])
     return histories
+
+
+def _iter_ai_logs(hass: HomeAssistant) -> list[AiActivityLogManager]:
+    logs: list[AiActivityLogManager] = []
+    for item in hass.data.get(DOMAIN, {}).values():
+        if isinstance(item, dict) and isinstance(
+            item.get("ai_log"), AiActivityLogManager
+        ):
+            logs.append(item["ai_log"])
+    return logs
 
 
 def _configured_defaults(
@@ -328,6 +364,24 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         )
         for history in _iter_alert_histories(hass):
             await history.async_resolve_pet_id_review(call.data["event_id"])
+        for ai_log in _iter_ai_logs(hass):
+            from_p = call.data.get("from_pet")
+            to_p = call.data.get("to_pet")
+            await ai_log.async_log(
+                category="reassign",
+                level="success",
+                title=f"Manual Reassign: {from_p or 'Unassigned'} → {to_p or 'Unassigned'}",
+                summary=f"Manual visit reassignment for {call.data['event_id']}.",
+                trigger="service",
+                pet=str(to_p or from_p) if (to_p or from_p) else None,
+                event_id=str(call.data["event_id"]),
+                outcome="reassigned" if to_p else "unassigned",
+                details={
+                    "from_pet": from_p,
+                    "to_pet": to_p,
+                    "robot": call.data.get("robot") or cfg_robot,
+                },
+            )
         if call.data.get("refresh", True):
             diag_list, _ = _iter_coordinators(hass)
             for coordinator in diag_list:
@@ -403,6 +457,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             raise HomeAssistantError(
                 "HA Whisker Pet ID is not configured yet. Add the integration first."
             )
+        t0 = time.monotonic()
         diag_coord = diag_list[0]
         alert_id = str(call.data.get("alert_id") or "").strip() or None
         target_event_id = str(call.data.get("event_id") or "").strip() or None
@@ -429,7 +484,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if target_event_id:
             try:
                 verify_result = await diag_coord.async_verify_visits_with_ai(
-                    trigger="service",
+                    trigger="research_alert",
                     event_id=target_event_id,
                     dry_run=False,
                     force=True,
@@ -438,7 +493,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 )
             except HomeAssistantError:
                 verify_result = await diag_coord.async_verify_visits_with_ai(
-                    trigger="service",
+                    trigger="research_alert",
                     dry_run=False,
                     limit=10,
                     video_escalation="thumbnail_then_video",
@@ -447,7 +502,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
                 )
         else:
             verify_result = await diag_coord.async_verify_visits_with_ai(
-                trigger="service",
+                trigger="research_alert",
                 dry_run=False,
                 limit=10,
                 video_escalation="thumbnail_then_video",
@@ -459,10 +514,56 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         summary_result: dict[str, Any] | None = None
         if bool(call.data.get("refresh_summary", True)) and health_list:
             summary_result = await health_list[0].async_run_health_summary(
-                trigger="service",
+                trigger="research_alert",
                 use_ai=True,
                 notify=False,
                 robot_id=robot_arg,
+            )
+
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        decisions_list = (
+            verify_result.get("decisions") if isinstance(verify_result, dict) else []
+        ) or []
+        overall_status = (
+            summary_result.get("overall_status")
+            if isinstance(summary_result, dict)
+            else None
+        )
+        for ai_log in _iter_ai_logs(hass):
+            await ai_log.async_log(
+                category="research_alert",
+                level="success" if decisions_list or summary_result else "info",
+                title=f"Research & Fix with AI ({pet_name or alert_id or 'alert'})",
+                summary=(
+                    f"Checked {len(decisions_list)} visit(s)"
+                    + (
+                        f" and refreshed summary ({overall_status})"
+                        if summary_result
+                        else ""
+                    )
+                    + "."
+                ),
+                trigger="research_alert",
+                duration_ms=duration_ms,
+                pet=pet_name,
+                event_id=target_event_id,
+                alert_id=alert_id,
+                outcome=overall_status or "completed",
+                details={
+                    "alert_id": alert_id,
+                    "event_id": target_event_id,
+                    "checked_candidates": (
+                        verify_result.get("checked_candidates")
+                        if isinstance(verify_result, dict)
+                        else None
+                    ),
+                    "mutated": (
+                        verify_result.get("mutated")
+                        if isinstance(verify_result, dict)
+                        else None
+                    ),
+                    "summary_refreshed": bool(summary_result),
+                },
             )
 
         return {
@@ -471,11 +572,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
             "pet": pet_name,
             "verification": verify_result,
             "summary_refreshed": bool(summary_result),
-            "overall_status": (
-                summary_result.get("overall_status")
-                if isinstance(summary_result, dict)
-                else None
-            ),
+            "overall_status": overall_status,
         }
 
     async def handle_resolve_alert(call: ServiceCall) -> ServiceResponse:
@@ -489,7 +586,40 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         resolved = await histories[0].async_resolve_alert(
             alert_id, reason=reason, dismissed=True
         )
+        for ai_log in _iter_ai_logs(hass):
+            await ai_log.async_log(
+                category="alert_action",
+                level="info",
+                title=f"Dismissed alert: {alert_id}",
+                summary=reason,
+                trigger="service",
+                alert_id=alert_id,
+                outcome="resolved" if resolved else "not_found",
+            )
         return {"resolved": resolved, "alert_id": alert_id}
+
+    async def handle_get_ai_logs(call: ServiceCall) -> ServiceResponse:
+        logs = _iter_ai_logs(hass)
+        if not logs:
+            raise HomeAssistantError(
+                "HA Whisker Pet ID is not configured yet. Add the integration first."
+            )
+        return logs[0].query(
+            category=call.data.get("category"),
+            level=call.data.get("level"),
+            pet=call.data.get("pet"),
+            search=call.data.get("search"),
+            days=call.data.get("days"),
+            limit=int(call.data.get("limit", 50)),
+        )
+
+    async def handle_clear_ai_logs(call: ServiceCall) -> ServiceResponse:
+        logs = _iter_ai_logs(hass)
+        if not logs:
+            raise HomeAssistantError(
+                "HA Whisker Pet ID is not configured yet. Add the integration first."
+            )
+        return await logs[0].async_clear(category=call.data.get("category"))
 
     async def handle_prepare_visit_clip(call: ServiceCall) -> ServiceResponse:
         event_id = str(call.data["event_id"]).strip()
@@ -624,6 +754,20 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         schema=PREPARE_VISIT_CLIP_SCHEMA,
         supports_response=SupportsResponse.OPTIONAL,
     )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_AI_LOGS,
+        handle_get_ai_logs,
+        schema=GET_AI_LOGS_SCHEMA,
+        supports_response=SupportsResponse.ONLY,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_CLEAR_AI_LOGS,
+        handle_clear_ai_logs,
+        schema=CLEAR_AI_LOGS_SCHEMA,
+        supports_response=SupportsResponse.OPTIONAL,
+    )
 
     return True
 
@@ -637,15 +781,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Set up HA Whisker Pet ID from a config entry."""
     alert_history = AlertHistoryManager(hass)
     await alert_history.async_load()
+    ai_log = AiActivityLogManager(hass)
+    await ai_log.async_load()
 
     health_coordinator = WhiskerHealthCoordinator(hass, entry)
     health_coordinator.attach_alert_history(alert_history)
+    health_coordinator.attach_ai_log(ai_log)
     await health_coordinator.async_config_entry_first_refresh()
     health_coordinator.start_schedule()
 
     diag_coordinator = WhiskerPetIdCoordinator(hass, entry)
     await diag_coordinator.async_load_store()
     diag_coordinator.attach_alert_history(alert_history)
+    diag_coordinator.attach_ai_log(ai_log)
     diag_coordinator.attach_health_coordinator(health_coordinator)
     await diag_coordinator.async_config_entry_first_refresh()
     diag_coordinator.start_reactive_listener()
@@ -655,6 +803,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "diagnostics": diag_coordinator,
         "health": health_coordinator,
         "alert_history": alert_history,
+        "ai_log": ai_log,
     }
 
     async def _handle_mobile_notification_action(event: Any) -> None:
@@ -662,8 +811,17 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         if action_raw.startswith("WHISKER_DISMISS:"):
             aid = action_raw.split(":", 1)[1].strip()
             if aid:
-                await alert_history.async_resolve_alert(
+                resolved = await alert_history.async_resolve_alert(
                     aid, reason="Dismissed from notification", dismissed=True
+                )
+                await ai_log.async_log(
+                    category="alert_action",
+                    level="info",
+                    title=f"Dismissed alert: {aid}",
+                    summary="Dismissed from notification",
+                    trigger="mobile_notification",
+                    alert_id=aid,
+                    outcome="resolved" if resolved else "not_found",
                 )
         elif action_raw.startswith("WHISKER_RESEARCH:"):
             aid = action_raw.split(":", 1)[1].strip()

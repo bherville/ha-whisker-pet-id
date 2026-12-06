@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 import re
@@ -883,6 +884,9 @@ async def _async_call_gemini_vision(
     attachments: list[dict[str, str]],
     known_pets: list[str],
     stage: str,
+    ai_log: Any = None,
+    trigger: str = "",
+    visit: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     structure = {
         "recommended_pet": {
@@ -917,6 +921,20 @@ async def _async_call_gemini_vision(
         },
     }
 
+    t0 = time.monotonic()
+    attachment_ids = [
+        str(a.get("media_content_id") or "")
+        for a in attachments
+        if isinstance(a, dict)
+    ]
+    visit_eid = str(visit.get("event_id") or "") if isinstance(visit, dict) else ""
+    assigned_list = (
+        [str(p) for p in (visit.get("assigned_pets") or []) if p]
+        if isinstance(visit, dict)
+        else []
+    )
+    weight_lbs = visit.get("weight_lbs") if isinstance(visit, dict) else None
+
     try:
         response = await hass.services.async_call(
             "ai_task",
@@ -931,13 +949,74 @@ async def _async_call_gemini_vision(
             blocking=True,
             return_response=True,
         )
+        raw_data = response.get("data") if isinstance(response, dict) else response
+        parsed = _parse_vision_response(raw_data, known_pets, stage=stage)
     except Exception as err:
-        if is_rate_limit_error(err):
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        rate_limited = is_rate_limit_error(err)
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="ai_vision",
+                level="error",
+                title=(
+                    f"AI Vision ({'Video' if stage == 'gemini_video' else 'Photo'}) "
+                    f"{'rate-limited' if rate_limited else 'failed'}"
+                ),
+                summary=str(err),
+                trigger=trigger,
+                duration_ms=duration_ms,
+                ai_task_entity=ai_task_entity,
+                pet=assigned_list[0] if assigned_list else None,
+                event_id=visit_eid or None,
+                outcome="rate_limited" if rate_limited else "error",
+                details={
+                    "stage": stage,
+                    "weight_lbs": weight_lbs,
+                    "from_pet": ", ".join(assigned_list) or "Unassigned",
+                    "attachments": attachment_ids,
+                    "error": str(err),
+                    "prompt_preview": instructions,
+                },
+            )
+        if rate_limited:
             raise GeminiRateLimitError(str(err)) from err
         raise
 
-    raw_data = response.get("data") if isinstance(response, dict) else response
-    return _parse_vision_response(raw_data, known_pets, stage=stage)
+    duration_ms = int((time.monotonic() - t0) * 1000)
+    if ai_log is not None:
+        rec = parsed.get("recommended_pet") or "UNCERTAIN"
+        resolved_pet = (
+            rec
+            if rec not in ("KEEP", "UNCERTAIN", "UNASSIGN")
+            else (assigned_list[0] if assigned_list else None)
+        )
+        stage_lbl = "Video" if stage == "gemini_video" else "Photo"
+        await ai_log.async_log(
+            category="ai_vision",
+            level="warning" if rec == "UNCERTAIN" else "success",
+            title=f"AI Vision ({stage_lbl}) → {rec}",
+            summary=str(parsed.get("reasoning") or ""),
+            trigger=trigger,
+            duration_ms=duration_ms,
+            ai_task_entity=ai_task_entity,
+            pet=resolved_pet,
+            event_id=visit_eid or None,
+            outcome=f"{rec} ({parsed.get('confidence')}, {parsed.get('visual_match')})",
+            details={
+                "stage": stage,
+                "weight_lbs": weight_lbs,
+                "from_pet": ", ".join(assigned_list) or "Unassigned",
+                "recommended_pet": rec,
+                "confidence": parsed.get("confidence"),
+                "confidence_score": parsed.get("confidence_score"),
+                "visual_match": parsed.get("visual_match"),
+                "needs_video": parsed.get("needs_video"),
+                "attachments": attachment_ids,
+                "prompt_preview": instructions,
+                "response_preview": json.dumps(raw_data, default=str),
+            },
+        )
+    return parsed
 
 
 async def async_verify_visit_with_gemini(
@@ -956,9 +1035,25 @@ async def async_verify_visit_with_gemini(
     robot_id: str | None = None,
     min_valid_weight_lbs: float = DEFAULT_MIN_VALID_WEIGHT_LBS,
     max_valid_weight_lbs: float = DEFAULT_MAX_VALID_WEIGHT_LBS,
+    ai_log: Any = None,
+    trigger: str = "",
 ) -> dict[str, Any]:
     """Run Stage 1 thumbnail verification and optional Stage 2 MP4 video escalation."""
+    visit_eid = str(visit.get("event_id") or "")
+    assigned_list = [str(p) for p in (visit.get("assigned_pets") or []) if p]
     if not (ai_task_entity or "").strip():
+        msg = "No AI Task entity is configured in HA Whisker Pet ID options."
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="ai_vision",
+                level="warning",
+                title="AI Vision skipped (no AI Task entity)",
+                summary=msg,
+                trigger=trigger,
+                pet=assigned_list[0] if assigned_list else None,
+                event_id=visit_eid or None,
+                outcome="unavailable",
+            )
         return {
             "recommended_pet": "UNCERTAIN",
             "confidence": "low",
@@ -966,10 +1061,23 @@ async def async_verify_visit_with_gemini(
             "visual_match": "unclear",
             "needs_video": False,
             "stage": "unavailable",
-            "reasoning": "No AI Task entity is configured in HA Whisker Pet ID options.",
+            "reasoning": msg,
         }
 
     if not hass.services.has_service("ai_task", "generate_data"):
+        msg = "Home Assistant ai_task.generate_data service is unavailable."
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="ai_vision",
+                level="warning",
+                title="AI Vision skipped (ai_task unavailable)",
+                summary=msg,
+                trigger=trigger,
+                ai_task_entity=ai_task_entity,
+                pet=assigned_list[0] if assigned_list else None,
+                event_id=visit_eid or None,
+                outcome="unavailable",
+            )
         return {
             "recommended_pet": "UNCERTAIN",
             "confidence": "low",
@@ -977,10 +1085,23 @@ async def async_verify_visit_with_gemini(
             "visual_match": "unclear",
             "needs_video": False,
             "stage": "unavailable",
-            "reasoning": "Home Assistant ai_task.generate_data service is unavailable.",
+            "reasoning": msg,
         }
 
     if not ref_attachments:
+        msg = "No cached Whisker pet reference photos available."
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="ai_vision",
+                level="warning",
+                title="AI Vision skipped (no pet reference photos)",
+                summary=msg,
+                trigger=trigger,
+                ai_task_entity=ai_task_entity,
+                pet=assigned_list[0] if assigned_list else None,
+                event_id=visit_eid or None,
+                outcome="no_references",
+            )
         return {
             "recommended_pet": "UNCERTAIN",
             "confidence": "low",
@@ -988,11 +1109,24 @@ async def async_verify_visit_with_gemini(
             "visual_match": "unclear",
             "needs_video": False,
             "stage": "no_references",
-            "reasoning": "No cached Whisker pet reference photos available.",
+            "reasoning": msg,
         }
 
     clip = _extract_primary_clip(visit)
     if clip is None:
+        msg = "No matching LR5 camera clip available for visual verification."
+        if ai_log is not None:
+            await ai_log.async_log(
+                category="ai_vision",
+                level="warning",
+                title="AI Vision skipped (no LR5 camera clip)",
+                summary=msg,
+                trigger=trigger,
+                ai_task_entity=ai_task_entity,
+                pet=assigned_list[0] if assigned_list else None,
+                event_id=visit_eid or None,
+                outcome="no_clip",
+            )
         return {
             "recommended_pet": "UNCERTAIN",
             "confidence": "low",
@@ -1000,7 +1134,7 @@ async def async_verify_visit_with_gemini(
             "visual_match": "no_cat_visible",
             "needs_video": False,
             "stage": "no_clip",
-            "reasoning": "No matching LR5 camera clip available for visual verification.",
+            "reasoning": msg,
         }
 
     known_pets = [str(p.get("name")) for p in pets if p.get("name")]
@@ -1041,6 +1175,9 @@ async def async_verify_visit_with_gemini(
                 attachments=[*ref_attachments, thumb_attachment],
                 known_pets=known_pets,
                 stage="gemini_thumbnail",
+                ai_log=ai_log,
+                trigger=trigger,
+                visit=visit,
             )
 
         esc_mode = (
@@ -1121,6 +1258,9 @@ async def async_verify_visit_with_gemini(
                     attachments=[*ref_attachments, *video_attachments],
                     known_pets=known_pets,
                     stage="gemini_video",
+                    ai_log=ai_log,
+                    trigger=trigger,
+                    visit=visit,
                 )
         except GeminiRateLimitError:
             raise

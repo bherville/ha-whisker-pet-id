@@ -12,6 +12,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.restore_state import RestoreEntity
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
+from .ai_log import AiActivityLogManager
 from .alert_history import AlertHistoryManager
 from .const import DOMAIN
 from .coordinator import WhiskerHealthCoordinator, WhiskerPetIdCoordinator
@@ -38,6 +39,7 @@ async def async_setup_entry(
     diag_coordinator: WhiskerPetIdCoordinator = runtime["diagnostics"]
     health_coordinator: WhiskerHealthCoordinator = runtime["health"]
     alert_history: AlertHistoryManager | None = runtime.get("alert_history")
+    ai_log: AiActivityLogManager | None = runtime.get("ai_log")
 
     entities: list[SensorEntity] = [
         WhiskerFlaggedVisitsSensor(diag_coordinator, entry),
@@ -46,6 +48,8 @@ async def async_setup_entry(
     ]
     if alert_history is not None:
         entities.append(WhiskerAlertHistorySensor(alert_history, entry))
+    if ai_log is not None:
+        entities.append(WhiskerAiActivityLogSensor(ai_log, entry))
 
     known_pets: set[str] = set()
     pets_map = (health_coordinator.data or {}).get("pets", {})
@@ -182,6 +186,44 @@ class WhiskerAlertHistorySensor(SensorEntity):
         """Return active alerts, recent 25 alerts, and per-cat/source totals."""
         payload = dict(self._alert_history.get_sensor_payload())
         payload.pop("active_count", None)
+        return payload
+
+
+class WhiskerAiActivityLogSensor(SensorEntity):
+    """Compact status sensor summarizing persistent AI & Pet Health activity logs."""
+
+    _attr_has_entity_name = True
+    _attr_translation_key = "ai_activity_log"
+    _attr_icon = "mdi:text-box-search-outline"
+    _attr_should_poll = False
+    _attr_state_class = SensorStateClass.MEASUREMENT
+
+    def __init__(self, ai_log: AiActivityLogManager, entry: ConfigEntry) -> None:
+        """Initialize the AI Activity log sensor."""
+        self._ai_log = ai_log
+        self._attr_unique_id = f"{entry.entry_id}_ai_activity_log"
+        self._attr_device_info = _service_device_info(entry)
+
+    async def async_added_to_hass(self) -> None:
+        """Subscribe to AI activity log updates."""
+        await super().async_added_to_hass()
+        self.async_on_remove(self._ai_log.add_listener(self._handle_log_update))
+
+    @callback
+    def _handle_log_update(self) -> None:
+        """Write updated state when a log entry is recorded or cleared."""
+        self.async_write_ha_state()
+
+    @property
+    def native_value(self) -> int:
+        """Return total logged AI & Pet Health entries."""
+        return int(self._ai_log.get_sensor_payload().get("total_logged", 0))
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """Return compact summary metadata (never full log array)."""
+        payload = dict(self._ai_log.get_sensor_payload())
+        payload.pop("total_logged", None)
         return payload
 
 

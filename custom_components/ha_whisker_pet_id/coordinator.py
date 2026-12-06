@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
@@ -19,6 +20,7 @@ from homeassistant.helpers.event import (
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .ai_log import AiActivityLogManager
 from .alert_history import AlertHistoryManager
 from .api import (
     async_get_pets_summary,
@@ -130,11 +132,16 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._last_alert_by_pet: dict[str, tuple[str, datetime]] = {}
         self._bootstrap_done = False
         self._alert_history: AlertHistoryManager | None = None
+        self._ai_log: AiActivityLogManager | None = None
         self._pet_avatars: dict[str, str] = {}
 
     def attach_alert_history(self, alert_history: AlertHistoryManager) -> None:
         """Attach persistent alert history manager."""
         self._alert_history = alert_history
+
+    def attach_ai_log(self, ai_log: AiActivityLogManager) -> None:
+        """Attach persistent AI activity logger."""
+        self._ai_log = ai_log
 
     def get_pet_avatar(self, pet_name: str) -> str | None:
         """Return cached /local pet avatar URL if available."""
@@ -379,6 +386,8 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 context,
                 ai_task_entity=task_entity,
                 use_ai=True,
+                ai_log=self._ai_log,
+                trigger=trigger,
             )
         else:
             summary = build_fallback_health_summary(context)
@@ -564,6 +573,7 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self._health_coordinator: WhiskerHealthCoordinator | None = None
         self._alert_history: AlertHistoryManager | None = None
+        self._ai_log: AiActivityLogManager | None = None
         self._store: Store[dict[str, Any]] = Store(
             hass, AUTO_ID_STORE_VERSION, AUTO_ID_STORE_KEY
         )
@@ -599,6 +609,10 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def attach_alert_history(self, alert_history: AlertHistoryManager) -> None:
         """Attach persistent alert history manager."""
         self._alert_history = alert_history
+
+    def attach_ai_log(self, ai_log: AiActivityLogManager) -> None:
+        """Attach persistent AI activity logger."""
+        self._ai_log = ai_log
 
     async def async_load_store(self) -> None:
         """Load persisted processed event IDs, baselines, and decision audit log."""
@@ -885,10 +899,18 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         retry_unreassigned: bool = False,
     ) -> dict[str, Any]:
         """Evaluate flagged visits via Hybrid Fast-Path and Gemini Vision with safety gates."""
+        manual_trigger = trigger in ("service", "fix_mismatches", "research_alert")
+        run_category = {
+            "fix_mismatches": "fix_mismatches",
+            "research_alert": "research_alert",
+            "service": "verify_visits",
+        }.get(trigger, "auto_pet_id")
+
         async with self._verify_lock:
+            run_t0 = time.monotonic()
             now_utc = datetime.now(timezone.utc)
             if (
-                trigger != "service"
+                not manual_trigger
                 and self._backoff_until is not None
                 and now_utc < self._backoff_until
             ):
@@ -906,11 +928,21 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             elif dry_run is False:
                 effective_mode = "auto_reassign"
             elif configured_mode == "off":
-                effective_mode = "dry_run" if trigger == "service" else "off"
+                effective_mode = "dry_run" if manual_trigger else "off"
             else:
                 effective_mode = configured_mode
 
             if effective_mode == "off":
+                if manual_trigger and self._ai_log is not None:
+                    await self._ai_log.async_log(
+                        category=run_category,
+                        level="warning",
+                        title=f"{run_category.replace('_', ' ').title()} skipped (off)",
+                        summary="Auto Pet ID mode is off.",
+                        trigger=trigger,
+                        duration_ms=int((time.monotonic() - run_t0) * 1000),
+                        outcome="skipped",
+                    )
                 return {"skipped": True, "reason": "auto_pet_id_mode is off", "decisions": []}
 
             use_fast_path = bool(
@@ -964,7 +996,11 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             max_per_run = int(
                 self.option(CONF_AUTO_PET_ID_MAX_PER_RUN, DEFAULT_AUTO_PET_ID_MAX_PER_RUN)
             )
-            batch_cap = min(max(1, limit), max_per_run) if trigger != "service" else max(1, limit)
+            batch_cap = (
+                min(max(1, limit), max_per_run)
+                if not manual_trigger
+                else max(1, limit)
+            )
 
             _, lr_coordinator, account = get_litterrobot_runtime(self.hass)
             websession = getattr(getattr(account, "session", None), "websession", None)
@@ -991,19 +1027,38 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             visits = visits_resp.get("visits", [])
 
+            visits_scanned = len(visits)
+            flagged_in_window = 0
+            skipped_processed = 0
+            skipped_clip_delay = 0
             if event_id:
                 target_id = event_id.strip()
                 candidates = [v for v in visits if v.get("event_id") == target_id]
                 if not candidates:
+                    if self._ai_log is not None:
+                        await self._ai_log.async_log(
+                            category=run_category,
+                            level="error",
+                            title=f"{run_category.replace('_', ' ').title()} failed",
+                            summary=f"PET_VISIT event_id '{target_id}' was not found in recent visits.",
+                            trigger=trigger,
+                            duration_ms=int((time.monotonic() - run_t0) * 1000),
+                            ai_task_entity=ai_task_entity,
+                            event_id=target_id,
+                            outcome="not_found",
+                            details={"visits_scanned": visits_scanned},
+                        )
                     raise HomeAssistantError(
                         f"PET_VISIT event_id '{target_id}' was not found in recent visits."
                     )
+                flagged_in_window = len(candidates)
             else:
                 candidates = []
                 for visit in visits:
                     eid = str(visit.get("event_id") or "")
                     if not eid or not visit.get("flags"):
                         continue
+                    flagged_in_window += 1
                     if visit.get("is_reassigned") is True and not force:
                         continue
                     if (
@@ -1011,10 +1066,12 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         and not force
                         and not retry_unreassigned
                     ):
+                        skipped_processed += 1
                         continue
-                    if trigger != "service":
+                    if not manual_trigger:
                         vdt = parse_timestamp(visit.get("timestamp"))
                         if vdt is not None and (now_utc - vdt).total_seconds() < clip_delay:
+                            skipped_clip_delay += 1
                             continue
                     candidates.append(visit)
                     if len(candidates) >= batch_cap:
@@ -1028,6 +1085,8 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             decisions: list[dict[str, Any]] = []
             mutated = False
             rate_limited = False
+            fast_path_runs = 0
+            ai_vision_calls = 0
 
             for visit in candidates:
                 eid = str(visit.get("event_id") or "")
@@ -1060,6 +1119,7 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     )
                     if fast_decision is not None:
                         raw_decision = fast_decision
+                        fast_path_runs += 1
                         self._stats["fast_path_count"] = int(
                             self._stats.get("fast_path_count", 0)
                         ) + 1
@@ -1075,6 +1135,7 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 )
                             )
                         try:
+                            ai_vision_calls += 1
                             raw_decision = await async_verify_visit_with_gemini(
                                 self.hass,
                                 websession,
@@ -1090,6 +1151,8 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                                 robot_id=effective_robot,
                                 min_valid_weight_lbs=min_weight,
                                 max_valid_weight_lbs=max_weight,
+                                ai_log=self._ai_log,
+                                trigger=trigger,
                             )
                             self._stats["gemini_calls_count"] = int(
                                 self._stats.get("gemini_calls_count", 0)
@@ -1152,10 +1215,48 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             self._stats["auto_reassigned_count"] = int(
                                 self._stats.get("auto_reassigned_count", 0)
                             ) + 1
+                        if self._ai_log is not None:
+                            await self._ai_log.async_log(
+                                category="reassign",
+                                level="success",
+                                title=f"{action.title()}: {from_pet or 'Unassigned'} → {to_pet or 'Unassigned'}",
+                                summary=gated["reason"],
+                                trigger=trigger,
+                                ai_task_entity=ai_task_entity,
+                                pet=to_pet or from_pet,
+                                event_id=eid,
+                                outcome=action,
+                                details={
+                                    "weight_lbs": weight_lbs,
+                                    "from_pet": from_pet,
+                                    "to_pet": to_pet,
+                                    "stage": raw_decision.get("stage"),
+                                    "confidence": raw_decision.get("confidence"),
+                                    "confidence_score": raw_decision.get("confidence_score"),
+                                },
+                            )
                     except HomeAssistantError as mut_err:
                         action = "needs_review"
                         gated["reason"] = f"Whisker mutation failed: {mut_err}"
                         self._stats["last_error"] = str(mut_err)
+                        if self._ai_log is not None:
+                            await self._ai_log.async_log(
+                                category="reassign",
+                                level="error",
+                                title=f"Reassign failed: {from_pet or 'Unassigned'} → {to_pet or 'Unassigned'}",
+                                summary=str(mut_err),
+                                trigger=trigger,
+                                ai_task_entity=ai_task_entity,
+                                pet=to_pet or from_pet,
+                                event_id=eid,
+                                outcome="failed",
+                                details={
+                                    "weight_lbs": weight_lbs,
+                                    "from_pet": from_pet,
+                                    "to_pet": to_pet,
+                                    "error": str(mut_err),
+                                },
+                            )
 
                 if action.startswith("dry_run_"):
                     self._stats["suggested_count"] = int(
@@ -1296,6 +1397,101 @@ class WhiskerPetIdCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         await self._alert_history.async_resolve_pet_id_review(
                             str(item["event_id"])
                         )
+
+            if self._ai_log is not None and (manual_trigger or candidates or rate_limited):
+                reassigned_cnt = sum(
+                    1 for d in decisions if d.get("action") == "reassign"
+                )
+                assigned_cnt = sum(1 for d in decisions if d.get("action") == "assign")
+                unassigned_cnt = sum(
+                    1 for d in decisions if d.get("action") == "unassign"
+                )
+                needs_review_cnt = sum(
+                    1 for d in decisions if d.get("action") == "needs_review"
+                )
+                dry_run_cnt = sum(
+                    1
+                    for d in decisions
+                    if str(d.get("action") or "").startswith("dry_run_")
+                )
+                run_duration_ms = int((time.monotonic() - run_t0) * 1000)
+                run_snaps: list[dict[str, str]] = []
+                for d in decisions:
+                    for snap in d.get("snapshots") or []:
+                        if isinstance(snap, dict) and snap.get("url"):
+                            run_snaps.append(snap)
+                            if len(run_snaps) >= 2:
+                                break
+                    if len(run_snaps) >= 2:
+                        break
+                cat_label = {
+                    "fix_mismatches": "Fix Mismatches",
+                    "research_alert": "Research & Fix",
+                    "verify_visits": "Verify Visits",
+                    "auto_pet_id": "Auto Pet ID",
+                }.get(run_category, "Pet ID Check")
+                if rate_limited:
+                    run_level = "error"
+                    run_title = f"{cat_label} paused (AI rate limit)"
+                elif needs_review_cnt > 0 and (reassigned_cnt + assigned_cnt + unassigned_cnt) == 0:
+                    run_level = "warning"
+                    run_title = f"{cat_label}: {needs_review_cnt} needs review"
+                elif (reassigned_cnt + assigned_cnt + unassigned_cnt) > 0:
+                    run_level = "success"
+                    run_title = (
+                        f"{cat_label}: fixed {reassigned_cnt + assigned_cnt + unassigned_cnt} "
+                        f"of {len(decisions)}"
+                    )
+                elif len(candidates) == 0:
+                    run_level = "info"
+                    run_title = f"{cat_label}: no flagged visits to check"
+                else:
+                    run_level = "info"
+                    run_title = f"{cat_label}: checked {len(decisions)} visit(s)"
+                run_summary = (
+                    f"Scanned {visits_scanned} visits ({flagged_in_window} flagged, "
+                    f"{len(candidates)} checked, {fast_path_runs} fast-path, "
+                    f"{ai_vision_calls} AI vision, "
+                    f"{reassigned_cnt + assigned_cnt + unassigned_cnt} updated, "
+                    f"{needs_review_cnt} review)."
+                )
+                await self._ai_log.async_log(
+                    category=run_category,
+                    level=run_level,
+                    title=run_title,
+                    summary=run_summary,
+                    trigger=trigger,
+                    duration_ms=run_duration_ms,
+                    ai_task_entity=ai_task_entity,
+                    pet=(
+                        decisions[0].get("to_pet") or decisions[0].get("from_pet")
+                        if len(decisions) == 1
+                        else None
+                    ),
+                    event_id=decisions[0].get("event_id") if len(decisions) == 1 else event_id,
+                    outcome=effective_mode,
+                    details={
+                        "mode": effective_mode,
+                        "visits_scanned": visits_scanned,
+                        "flagged_in_window": flagged_in_window,
+                        "skipped_processed": skipped_processed,
+                        "skipped_clip_delay": skipped_clip_delay,
+                        "candidates_checked": len(candidates),
+                        "fast_path": fast_path_runs,
+                        "ai_vision": ai_vision_calls,
+                        "reassigned": reassigned_cnt,
+                        "assigned": assigned_cnt,
+                        "unassigned": unassigned_cnt,
+                        "needs_review": needs_review_cnt,
+                        "dry_run": dry_run_cnt,
+                        "rate_limited": rate_limited,
+                        "decisions": [
+                            f"{d.get('event_id')}: {d.get('from_pet') or 'Unassigned'} -> {d.get('to_pet') or '—'} [{d.get('stage')}/{d.get('action')}]"
+                            for d in decisions
+                        ],
+                    },
+                    snapshots=run_snaps,
+                )
 
             # Update entity snapshots immediately
             if isinstance(self.data, dict):

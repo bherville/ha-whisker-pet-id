@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 DOMAIN = "ha_whisker_pet_id"
-INTEGRATION_VERSION = "0.9.1"
+INTEGRATION_VERSION = "0.9.2"
 FRONTEND_SCRIPT_URL = f"/{DOMAIN}/cards.js"
 LITTERROBOT_DOMAIN = "litterrobot"
 
@@ -101,6 +101,22 @@ ALERT_HISTORY_STORE_KEY = f"{DOMAIN}.alert_history"
 ALERT_HISTORY_STORE_VERSION = 1
 ALERT_HISTORY_MAX_ENTRIES = 200
 EVENT_ALERT = f"{DOMAIN}_alert"
+
+AI_LOG_STORE_KEY = f"{DOMAIN}.ai_activity_log"
+AI_LOG_STORE_VERSION = 1
+AI_LOG_MAX_ENTRIES = 250
+EVENT_AI_LOG = f"{DOMAIN}_ai_log"
+AI_LOG_CATEGORIES = (
+    "fix_mismatches",
+    "auto_pet_id",
+    "verify_visits",
+    "research_alert",
+    "ai_vision",
+    "health_summary",
+    "reassign",
+    "alert_action",
+)
+AI_LOG_LEVELS = ("info", "success", "warning", "error")
 ALERT_SOURCES = (
     "health_cluster",
     "health_summary",
@@ -121,3 +137,5 @@ SERVICE_GET_ALERT_HISTORY = "get_alert_history"
 SERVICE_RESEARCH_ALERT = "research_alert"
 SERVICE_RESOLVE_ALERT = "resolve_alert"
 SERVICE_PREPARE_VISIT_CLIP = "prepare_visit_clip"
+SERVICE_GET_AI_LOGS = "get_ai_logs"
+SERVICE_CLEAR_AI_LOGS = "clear_ai_logs"

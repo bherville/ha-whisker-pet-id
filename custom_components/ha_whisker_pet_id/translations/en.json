@@ -75,6 +75,9 @@
       },
       "pet_health_summary": {
         "name": "{pet_name} health summary"
+      },
+      "ai_activity_log": {
+        "name": "AI Activity log"
       }
     },
     "binary_sensor": {
@@ -428,6 +431,46 @@
         "robot": {
           "name": "Robot",
           "description": "Optional Litter-Robot 5 name or serial."
+        }
+      }
+    },
+    "get_ai_logs": {
+      "name": "Get AI & Pet Health Activity Logs",
+      "description": "Query persistent logs of Fix Mismatches runs, AI Vision calls, Research & Fix runs, Health summaries, and reassignments.",
+      "fields": {
+        "category": {
+          "name": "Category",
+          "description": "Filter by activity category."
+        },
+        "level": {
+          "name": "Level",
+          "description": "Filter by severity level (info, success, warning, error)."
+        },
+        "pet": {
+          "name": "Pet Name",
+          "description": "Filter entries mentioning a specific pet."
+        },
+        "search": {
+          "name": "Search Text",
+          "description": "Case-insensitive substring filter across titles, summaries, IDs, and details."
+        },
+        "days": {
+          "name": "Lookback Days",
+          "description": "Optional number of days back to include."
+        },
+        "limit": {
+          "name": "Max Entries",
+          "description": "Maximum number of log entries to return."
+        }
+      }
+    },
+    "clear_ai_logs": {
+      "name": "Clear AI & Pet Health Activity Logs",
+      "description": "Clear all stored AI & Pet Health activity log entries or entries in a single category.",
+      "fields": {
+        "category": {
+          "name": "Category",
+          "description": "Optional category to clear (leave empty to clear all logs)."
         }
       }
     }

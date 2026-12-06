@@ -1,10 +1,11 @@
 /* Built-in Lovelace cards for HA Whisker Pet ID */
 
-const CARD_VERSION = "0.9.1";
+const CARD_VERSION = "0.9.2";
 
 const DEFAULT_HEALTH_ENTITY = "sensor.ha_whisker_pet_id_health_summary";
 const DEFAULT_HISTORY_ENTITY = "sensor.ha_whisker_pet_id_alert_history";
 const DEFAULT_AI_ENTITY = "sensor.ha_whisker_pet_id_ai_pet_id_status";
+const DEFAULT_AI_LOG_ENTITY = "sensor.ha_whisker_pet_id_ai_activity_log";
 const DEFAULT_FIX_BUTTON_ENTITY = "button.ha_whisker_pet_id_fix_pet_id_mismatches";
 
 function escapeHtml(value) {
@@ -2077,6 +2078,7 @@ class WhiskerAutoPetIdCard extends HTMLElement {
     this._page = 0;
     this._expandedIds = new Set();
     this._runningFix = false;
+    this._fixFeedback = "";
     this._lightbox = null;
     this._lastSig = "";
     this._onKeyDown = (ev) => {
@@ -2180,12 +2182,25 @@ class WhiskerAutoPetIdCard extends HTMLElement {
 
   async _triggerFixMismatches() {
     if (!this._hass || !this._config.fix_button_entity || this._runningFix) return;
+    const prevLogAt =
+      this._hass.states?.[DEFAULT_AI_LOG_ENTITY]?.attributes?.last_entry_at || "";
     this._runningFix = true;
+    this._fixFeedback = "";
     this._render();
     try {
       await this._hass.callService("button", "press", {
         entity_id: this._config.fix_button_entity,
       });
+      const logAttrs = this._hass.states?.[DEFAULT_AI_LOG_ENTITY]?.attributes || {};
+      if (logAttrs.last_entry_at && logAttrs.last_entry_at !== prevLogAt && logAttrs.last_title) {
+        this._fixFeedback = logAttrs.last_summary
+          ? `${logAttrs.last_title} — ${logAttrs.last_summary}`
+          : String(logAttrs.last_title);
+      } else {
+        this._fixFeedback = "Mismatch check completed — see AI & Pet Health Activity Log for details.";
+      }
+    } catch (err) {
+      this._fixFeedback = `Mismatch check failed: ${err?.message || err}`;
     } finally {
       this._runningFix = false;
       this._render();
@@ -2464,6 +2479,9 @@ class WhiskerAutoPetIdCard extends HTMLElement {
     const errorBanner = attrs.last_error
       ? `<div class="callout warn">Last notice: ${escapeHtml(attrs.last_error)}</div>`
       : "";
+    const fixFeedbackBanner = this._fixFeedback
+      ? `<div class="callout ${this._fixFeedback.startsWith("Mismatch check failed") ? "err" : "ok"}">${escapeHtml(this._fixFeedback)}</div>`
+      : "";
 
     const pagerHtml = renderPagerHtml(decisions.length, this._page, pageSize);
     const hasFixBtn = Boolean(
@@ -2491,6 +2509,7 @@ class WhiskerAutoPetIdCard extends HTMLElement {
         </div>
 
         ${errorBanner}
+        ${fixFeedbackBanner}
 
         <div class="metrics">
           <span class="metric-pill"><strong>${Number(attrs.auto_reassigned_count || 0)}</strong> Reassigned</span>
@@ -2774,6 +2793,610 @@ class WhiskerPetOverviewCard extends HTMLElement {
   }
 }
 
+class WhiskerAiLogCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {
+      title: "AI & Pet Health Activity Log",
+      entity: DEFAULT_AI_LOG_ENTITY,
+      page_size: 10,
+      max_rows: 100,
+    };
+    this._hass = null;
+    this._filter = "all";
+    this._search = "";
+    this._page = 0;
+    this._expandedIds = new Set();
+    this._entries = [];
+    this._countsByCategory = {};
+    this._countsByLevel = {};
+    this._totalLogged = 0;
+    this._loading = false;
+    this._loadError = "";
+    this._confirmClear = false;
+    this._clearing = false;
+    this._lastSig = "";
+    this._fetchedOnce = false;
+    this._lightbox = null;
+    this._onKeyDown = (ev) => {
+      if (!this._lightbox) return;
+      if (ev.key === "Escape") {
+        this._lightbox = null;
+        this._render();
+      } else if (ev.key === "ArrowLeft" && this._lightbox.items?.length > 1) {
+        const total = this._lightbox.items.length;
+        this._lightbox = {
+          ...this._lightbox,
+          index: (this._lightbox.index - 1 + total) % total,
+        };
+        this._render();
+      } else if (ev.key === "ArrowRight" && this._lightbox.items?.length > 1) {
+        const total = this._lightbox.items.length;
+        this._lightbox = {
+          ...this._lightbox,
+          index: (this._lightbox.index + 1) % total,
+        };
+        this._render();
+      }
+    };
+  }
+
+  connectedCallback() {
+    window.addEventListener("keydown", this._onKeyDown);
+  }
+
+  disconnectedCallback() {
+    window.removeEventListener("keydown", this._onKeyDown);
+  }
+
+  static getConfigForm() {
+    return {
+      schema: [
+        { name: "title", selector: { text: {} } },
+        { name: "entity", selector: { entity: { domain: "sensor" } } },
+        { name: "page_size", selector: { number: { min: 1, max: 50, mode: "box" } } },
+        { name: "max_rows", selector: { number: { min: 10, max: 250, mode: "box" } } },
+      ],
+    };
+  }
+
+  static getStubConfig() {
+    return {
+      title: "AI & Pet Health Activity Log",
+      entity: DEFAULT_AI_LOG_ENTITY,
+      page_size: 10,
+      max_rows: 100,
+    };
+  }
+
+  getGridOptions() {
+    return {
+      columns: "full",
+      min_columns: 12,
+    };
+  }
+
+  setConfig(config) {
+    if (!config || typeof config !== "object") {
+      throw new Error("Invalid card configuration");
+    }
+    this._config = {
+      title: config.title || "AI & Pet Health Activity Log",
+      entity: config.entity || DEFAULT_AI_LOG_ENTITY,
+      page_size: Math.max(1, Number(config.page_size || 10)),
+      max_rows: Math.max(10, Math.min(250, Number(config.max_rows || 100))),
+    };
+    this._page = 0;
+    this._lastSig = "";
+    this._fetchedOnce = false;
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    const stateObj = hass?.states?.[this._config.entity];
+    const sig = `${stateObj?.state || ""}|${stateObj?.attributes?.last_entry_at || ""}|${stateObj?.last_updated || ""}`;
+    if (sig !== this._lastSig || !this._fetchedOnce) {
+      this._lastSig = sig;
+      this._fetchedOnce = true;
+      this._fetchLogs();
+    }
+  }
+
+  getCardSize() {
+    return 6;
+  }
+
+  async _fetchLogs() {
+    if (!this._hass || typeof this._hass.callWS !== "function") return;
+    this._loading = true;
+    this._render();
+    try {
+      const res = await this._hass.callWS({
+        type: "call_service",
+        domain: "ha_whisker_pet_id",
+        service: "get_ai_logs",
+        service_data: { limit: this._config.max_rows },
+        return_response: true,
+      });
+      const payload = res?.response ?? res ?? {};
+      this._entries = Array.isArray(payload.entries) ? payload.entries : [];
+      this._countsByCategory =
+        payload.counts_by_category && typeof payload.counts_by_category === "object"
+          ? payload.counts_by_category
+          : {};
+      this._countsByLevel =
+        payload.counts_by_level && typeof payload.counts_by_level === "object"
+          ? payload.counts_by_level
+          : {};
+      this._totalLogged = Number(payload.total_logged ?? this._entries.length);
+      this._loadError = "";
+    } catch (err) {
+      this._loadError = `Unable to load AI logs: ${err?.message || err}`;
+    } finally {
+      this._loading = false;
+      this._render();
+    }
+  }
+
+  async _clearLogs() {
+    if (!this._hass || this._clearing) return;
+    if (!this._confirmClear) {
+      this._confirmClear = true;
+      this._render();
+      return;
+    }
+    this._clearing = true;
+    this._render();
+    try {
+      await this._hass.callService("ha_whisker_pet_id", "clear_ai_logs", {});
+      this._confirmClear = false;
+      this._expandedIds.clear();
+      this._page = 0;
+      await this._fetchLogs();
+    } catch (err) {
+      this._loadError = `Clear failed: ${err?.message || err}`;
+    } finally {
+      this._clearing = false;
+      this._render();
+    }
+  }
+
+  _toggleRow(id) {
+    if (this._expandedIds.has(id)) {
+      this._expandedIds.delete(id);
+    } else {
+      this._expandedIds.add(id);
+    }
+    this._render();
+  }
+
+  _formatCategory(category) {
+    const map = {
+      fix_mismatches: "Fix Mismatches",
+      auto_pet_id: "Auto Pet ID",
+      verify_visits: "Verify Visits",
+      research_alert: "Research & Fix",
+      ai_vision: "AI Vision",
+      health_summary: "Health AI",
+      reassign: "Reassign",
+      alert_action: "Alert Action",
+    };
+    return map[category] || titleCaseWords(category);
+  }
+
+  _levelPillClass(level) {
+    const val = String(level || "info").toLowerCase();
+    if (val === "success") return "resolved";
+    if (val === "warning") return "watch";
+    if (val === "error") return "active";
+    return "confirmed";
+  }
+
+  _formatDuration(ms) {
+    if (ms === null || ms === undefined || !Number.isFinite(Number(ms))) return "—";
+    const num = Number(ms);
+    if (num < 1000) return `${Math.round(num)} ms`;
+    return `${(num / 1000).toFixed(1)} s`;
+  }
+
+  _filteredEntries() {
+    const searchCf = this._search.trim().toLowerCase();
+    return this._entries.filter((item) => {
+      if (this._filter === "_level_error") {
+        if (String(item?.level || "").toLowerCase() !== "error") return false;
+      } else if (this._filter !== "all") {
+        if (String(item?.category || "") !== this._filter) return false;
+      }
+      if (searchCf) {
+        const hay = [
+          item?.title,
+          item?.summary,
+          item?.outcome,
+          item?.pet,
+          item?.event_id,
+          item?.alert_id,
+          item?.category,
+          JSON.stringify(item?.details || {}),
+        ]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(searchCf)) return false;
+      }
+      return true;
+    });
+  }
+
+  _renderLogDetailsHtml(entry) {
+    const d = entry?.details && typeof entry.details === "object" ? entry.details : {};
+    const fields = [];
+    const addField = (label, val) => {
+      if (val === null || val === undefined || val === "") return;
+      fields.push(
+        `<div class="detail-item"><span class="detail-label">${escapeHtml(label)}</span><span class="detail-value">${escapeHtml(val)}</span></div>`
+      );
+    };
+    addField("Category", this._formatCategory(entry?.category));
+    addField("Trigger", entry?.trigger ? titleCaseWords(entry.trigger) : "—");
+    addField("Outcome", entry?.outcome || "—");
+    addField("Duration", this._formatDuration(entry?.duration_ms));
+    addField("AI Task Entity", entry?.ai_task_entity || "—");
+    addField("Cat", entry?.pet || "—");
+    addField("Event ID", entry?.event_id || "");
+    addField("Alert ID", entry?.alert_id || "");
+
+    const extraPairs = [];
+    for (const [k, v] of Object.entries(d)) {
+      if (
+        k === "prompt_preview" ||
+        k === "response_preview" ||
+        k === "decisions" ||
+        k === "attachments" ||
+        v === null ||
+        v === undefined ||
+        v === ""
+      ) {
+        continue;
+      }
+      const formatted = typeof v === "object" ? JSON.stringify(v) : String(v);
+      extraPairs.push(
+        `<div class="detail-item"><span class="detail-label">${escapeHtml(titleCaseWords(k))}</span><span class="detail-value mono">${escapeHtml(formatted)}</span></div>`
+      );
+    }
+
+    const summaryHtml = entry?.summary
+      ? `<div class="detail-note">${escapeHtml(entry.summary)}</div>`
+      : "";
+
+    const listBlocks = [];
+    if (Array.isArray(d.decisions) && d.decisions.length) {
+      listBlocks.push(
+        `<details class="log-collapse"><summary>Checked Visits (${d.decisions.length})</summary><pre class="log-pre">${escapeHtml(d.decisions.join("\n"))}</pre></details>`
+      );
+    }
+    if (Array.isArray(d.attachments) && d.attachments.length) {
+      listBlocks.push(
+        `<details class="log-collapse"><summary>Media Attachments (${d.attachments.length})</summary><pre class="log-pre">${escapeHtml(d.attachments.join("\n"))}</pre></details>`
+      );
+    }
+    if (d.prompt_preview) {
+      listBlocks.push(
+        `<details class="log-collapse"><summary>Prompt Sent to AI</summary><pre class="log-pre">${escapeHtml(d.prompt_preview)}</pre></details>`
+      );
+    }
+    if (d.response_preview) {
+      listBlocks.push(
+        `<details class="log-collapse"><summary>AI Response</summary><pre class="log-pre">${escapeHtml(d.response_preview)}</pre></details>`
+      );
+    }
+
+    const snapsHtml = renderSnapshotsHtml(entry?.snapshots, "");
+    return `
+      <div class="detail-grid">${fields.join("")}${extraPairs.join("")}</div>
+      ${summaryHtml}
+      ${listBlocks.join("")}
+      ${snapsHtml}
+    `;
+  }
+
+  _render() {
+    if (!this.shadowRoot) return;
+    const prevActive = this.shadowRoot.activeElement;
+    const wasSearch = Boolean(prevActive?.classList?.contains("log-search-input"));
+    const selStart = wasSearch ? prevActive.selectionStart : null;
+    const selEnd = wasSearch ? prevActive.selectionEnd : null;
+
+    const stateObj = this._hass?.states?.[this._config.entity];
+    const attrs = stateObj?.attributes || {};
+    const errCount = Number(
+      this._countsByLevel.error ?? attrs.error_count ?? 0
+    );
+    const warnCount = Number(
+      this._countsByLevel.warning ?? attrs.warning_count ?? 0
+    );
+    const badgeCls = errCount > 0 ? "err" : warnCount > 0 ? "warn" : "ok";
+    const badgeLabel =
+      errCount > 0
+        ? `${errCount} Error${errCount === 1 ? "" : "s"}`
+        : warnCount > 0
+        ? `${warnCount} Warning${warnCount === 1 ? "" : "s"}`
+        : "OK";
+
+    const filtered = this._filteredEntries();
+    const pageSize = this._config.page_size;
+    const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
+    this._page = Math.min(Math.max(0, this._page), totalPages - 1);
+    const start = this._page * pageSize;
+    const pageRows = filtered.slice(start, start + pageSize);
+
+    const catCount = (c) =>
+      Number(
+        this._countsByCategory[c] ??
+          attrs.counts_by_category?.[c] ??
+          0
+      );
+
+    const filters = [
+      { id: "all", label: `All (${this._entries.length})` },
+      { id: "fix_mismatches", label: `Fix Mismatches (${catCount("fix_mismatches")})` },
+      { id: "ai_vision", label: `AI Vision (${catCount("ai_vision")})` },
+      { id: "research_alert", label: `Research & Fix (${catCount("research_alert")})` },
+      { id: "health_summary", label: `Health AI (${catCount("health_summary")})` },
+      { id: "auto_pet_id", label: `Auto Pet ID (${catCount("auto_pet_id")})` },
+      { id: "reassign", label: `Reassign (${catCount("reassign")})` },
+      { id: "_level_error", label: `Errors (${errCount})` },
+    ];
+
+    const rowsHtml = pageRows.length
+      ? pageRows
+          .map((item, idx) => {
+            const key = String(item?.id || `${item?.timestamp || ""}:${start + idx}`);
+            const isExpanded = this._expandedIds.has(key);
+            const lvl = String(item?.level || "info").toLowerCase();
+            const lvlCls = this._levelPillClass(lvl);
+            const hasSnaps = Array.isArray(item?.snapshots) && item.snapshots.length > 0;
+            const snapIcon = hasSnaps ? `<span class="snap-badge" title="Snapshots attached">📷</span>` : "";
+            const petTag = item?.pet ? ` · ${escapeHtml(item.pet)}` : "";
+            return `
+              <tr class="decision-row ${isExpanded ? "expanded" : ""}" data-log-id="${escapeHtml(key)}" tabindex="0" role="button" aria-expanded="${isExpanded ? "true" : "false"}">
+                <td class="mono">
+                  <span class="time-cell">
+                    <span class="expand-icon">▸</span>
+                    <span>${escapeHtml(formatTimestamp(item?.timestamp))}</span>
+                  </span>
+                </td>
+                <td>${escapeHtml(this._formatCategory(item?.category))}</td>
+                <td>
+                  <strong>${escapeHtml(item?.title || "Activity")}</strong>${snapIcon}
+                  <div class="subline">${escapeHtml(item?.summary || "")}${petTag}</div>
+                </td>
+                <td class="mono">${escapeHtml(this._formatDuration(item?.duration_ms))}</td>
+                <td><span class="status-pill ${escapeHtml(lvlCls)}">${escapeHtml(lvl)}</span></td>
+              </tr>
+              ${
+                isExpanded
+                  ? `<tr class="detail-row"><td colspan="5">${this._renderLogDetailsHtml(item)}</td></tr>`
+                  : ""
+              }
+            `;
+          })
+          .join("")
+      : `<tr><td colspan="5" class="empty">${
+          this._loading
+            ? "Loading AI & Pet Health activity logs…"
+            : "No matching AI & Pet Health activity log entries yet."
+        }</td></tr>`;
+
+    const lastAt = attrs.last_entry_at || this._entries[0]?.timestamp || null;
+    this.shadowRoot.innerHTML = `
+      <style>
+        ${SHARED_STYLES}
+        .log-toolbar {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          gap: 10px;
+          flex-wrap: wrap;
+          margin-bottom: 10px;
+        }
+        .log-search-input {
+          min-width: 200px;
+          flex: 0 1 260px;
+          padding: 6px 10px;
+          border-radius: 999px;
+          border: 1px solid var(--divider-color, rgba(127, 127, 127, 0.28));
+          background: var(--secondary-background-color, rgba(127, 127, 127, 0.08));
+          color: var(--primary-text-color);
+          font-size: 0.78rem;
+          font-family: inherit;
+          outline: none;
+        }
+        .log-search-input:focus {
+          border-color: var(--primary-color, #03a9f4);
+        }
+        .action-btn.danger {
+          border-color: rgba(229, 57, 53, 0.45);
+          background: rgba(229, 57, 53, 0.14);
+          color: var(--error-color, #e53935);
+        }
+        .subline {
+          font-size: 0.74rem;
+          color: var(--secondary-text-color);
+          margin-top: 2px;
+          word-break: break-word;
+        }
+        .log-collapse {
+          margin-top: 8px;
+          border: 1px solid var(--divider-color, rgba(127, 127, 127, 0.22));
+          border-radius: 8px;
+          padding: 6px 10px;
+          background: var(--card-background-color, rgba(0, 0, 0, 0.15));
+        }
+        .log-collapse summary {
+          cursor: pointer;
+          font-size: 0.74rem;
+          font-weight: 600;
+          color: var(--primary-color, #03a9f4);
+          user-select: none;
+        }
+        .log-pre {
+          margin: 8px 0 2px 0;
+          white-space: pre-wrap;
+          word-break: break-word;
+          font-size: 0.73rem;
+          line-height: 1.4;
+          font-family: var(--code-font-family, monospace);
+          color: var(--primary-text-color);
+          max-height: 260px;
+          overflow: auto;
+        }
+        .mono {
+          font-variant-numeric: tabular-nums;
+          font-family: var(--code-font-family, monospace);
+          font-size: 0.76rem;
+        }
+      </style>
+      <ha-card>
+        <div class="header">
+          <div>
+            <h2 class="title">${escapeHtml(this._config.title)}</h2>
+            <div class="subtitle">Last event: ${escapeHtml(formatTimestamp(lastAt))}</div>
+          </div>
+          <div class="header-actions">
+            <button class="action-btn" data-action="refresh-logs" type="button" ${
+              this._loading ? "disabled" : ""
+            }>${this._loading ? "Refreshing…" : "Refresh"}</button>
+            <button class="action-btn ${this._confirmClear ? "danger" : ""}" data-action="clear-logs" type="button" ${
+              this._clearing || !this._entries.length ? "disabled" : ""
+            }>${
+              this._clearing
+                ? "Clearing…"
+                : this._confirmClear
+                ? "Confirm Clear?"
+                : "Clear"
+            }</button>
+            <span class="badge ${escapeHtml(badgeCls)}">${escapeHtml(badgeLabel)}</span>
+          </div>
+        </div>
+
+        ${this._loadError ? `<div class="callout err">${escapeHtml(this._loadError)}</div>` : ""}
+
+        <div class="metrics">
+          <span class="metric-pill"><strong>${this._totalLogged}</strong> Total</span>
+          <span class="metric-pill"><strong>${catCount("fix_mismatches")}</strong> Fix Runs</span>
+          <span class="metric-pill"><strong>${catCount("ai_vision")}</strong> AI Vision</span>
+          <span class="metric-pill"><strong>${catCount("health_summary")}</strong> Health AI</span>
+          <span class="metric-pill"><strong>${catCount("reassign")}</strong> Reassigns</span>
+          <span class="metric-pill"><strong>${errCount}</strong> Errors</span>
+        </div>
+
+        <div class="log-toolbar">
+          <div class="filters" style="margin-bottom:0;">
+            ${filters
+              .map(
+                (f) => `<button class="chip ${this._filter === f.id ? "active" : ""}" data-filter="${escapeHtml(f.id)}" type="button">${escapeHtml(f.label)}</button>`
+              )
+              .join("")}
+          </div>
+          <input
+            class="log-search-input"
+            type="search"
+            placeholder="Search cat, event ID, reasoning…"
+            value="${escapeHtml(this._search)}"
+            aria-label="Search AI activity logs"
+          />
+        </div>
+
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Time</th>
+                <th>Category</th>
+                <th>Event</th>
+                <th>Duration</th>
+                <th>Level</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rowsHtml}
+            </tbody>
+          </table>
+        </div>
+        ${renderPagerHtml(filtered.length, this._page, pageSize)}
+        ${renderLightboxHtml(this._lightbox)}
+      </ha-card>
+    `;
+
+    const refreshBtn = this.shadowRoot.querySelector('button[data-action="refresh-logs"]');
+    if (refreshBtn) {
+      refreshBtn.addEventListener("click", () => {
+        this._confirmClear = false;
+        this._fetchLogs();
+      });
+    }
+
+    const clearBtn = this.shadowRoot.querySelector('button[data-action="clear-logs"]');
+    if (clearBtn) {
+      clearBtn.addEventListener("click", () => {
+        this._clearLogs();
+      });
+    }
+
+    this.shadowRoot.querySelectorAll("button.chip[data-filter]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this._filter = btn.getAttribute("data-filter") || "all";
+        this._confirmClear = false;
+        this._page = 0;
+        this._render();
+      });
+    });
+
+    const searchInput = this.shadowRoot.querySelector(".log-search-input");
+    if (searchInput) {
+      searchInput.addEventListener("input", (ev) => {
+        this._search = ev.target?.value || "";
+        this._page = 0;
+        this._render();
+      });
+      if (wasSearch) {
+        searchInput.focus();
+        if (selStart !== null && selEnd !== null) {
+          searchInput.setSelectionRange(selStart, selEnd);
+        }
+      }
+    }
+
+    this.shadowRoot.querySelectorAll("tr.decision-row[data-log-id]").forEach((row) => {
+      const key = row.getAttribute("data-log-id") || "";
+      row.addEventListener("click", () => this._toggleRow(key));
+      row.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
+          ev.preventDefault();
+          this._toggleRow(key);
+        }
+      });
+    });
+
+    this.shadowRoot.querySelectorAll("button.pager-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dir = btn.getAttribute("data-page");
+        if (dir === "prev" && this._page > 0) {
+          this._page -= 1;
+          this._render();
+        } else if (dir === "next" && this._page < totalPages - 1) {
+          this._page += 1;
+          this._render();
+        }
+      });
+    });
+
+    bindLightboxInteractions(this);
+  }
+}
+
 if (!customElements.get("whisker-health-archive-card")) {
   customElements.define("whisker-health-archive-card", WhiskerHealthArchiveCard);
 }
@@ -2782,6 +3405,9 @@ if (!customElements.get("whisker-auto-pet-id-card")) {
 }
 if (!customElements.get("whisker-pet-overview-card")) {
   customElements.define("whisker-pet-overview-card", WhiskerPetOverviewCard);
+}
+if (!customElements.get("whisker-ai-log-card")) {
+  customElements.define("whisker-ai-log-card", WhiskerAiLogCard);
 }
 
 window.customCards = window.customCards || [];
@@ -2813,6 +3439,17 @@ if (!window.customCards.some((card) => card.type === "whisker-auto-pet-id-card")
     name: "Whisker Smart Cat ID",
     description:
       "Displays Smart Cat ID status, clean weight baselines with cat avatars, and paginated visit corrections with clickable lightbox details.",
+    preview: true,
+    documentationURL:
+      "https://gitlab.com/bherville/home-assistant/ha-whisker-pet-id",
+  });
+}
+if (!window.customCards.some((card) => card.type === "whisker-ai-log-card")) {
+  window.customCards.push({
+    type: "whisker-ai-log-card",
+    name: "Whisker AI & Pet Health Activity Log",
+    description:
+      "Searchable, filterable log viewer for Fix Mismatches runs, AI Vision decisions, Research & Fix runs, Health AI summaries, and reassignments.",
     preview: true,
     documentationURL:
       "https://gitlab.com/bherville/home-assistant/ha-whisker-pet-id",

@@ -63,7 +63,7 @@ class WhiskerFixPetIdButton(
             ),
         )
         await self.coordinator.async_verify_visits_with_ai(
-            trigger="service",
+            trigger="fix_mismatches",
             dry_run=False,
             limit=limit,
             retry_unreassigned=True,

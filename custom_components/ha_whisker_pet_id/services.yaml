@@ -609,3 +609,85 @@ prepare_visit_clip:
       example: "Laundry Room"
       selector:
         text:
+
+get_ai_logs:
+  name: Get AI & Pet Health Activity Logs
+  description: Query persistent logs of Fix Mismatches runs, AI Vision calls, Research & Fix runs, Health summaries, and reassignments.
+  fields:
+    category:
+      name: Category
+      description: Filter by activity category.
+      required: false
+      selector:
+        select:
+          options:
+            - "fix_mismatches"
+            - "auto_pet_id"
+            - "verify_visits"
+            - "research_alert"
+            - "ai_vision"
+            - "health_summary"
+            - "reassign"
+            - "alert_action"
+    level:
+      name: Level
+      description: Filter by severity level (info, success, warning, error).
+      required: false
+      selector:
+        select:
+          options:
+            - "info"
+            - "success"
+            - "warning"
+            - "error"
+    pet:
+      name: Pet Name
+      description: Filter entries mentioning a specific pet (e.g. Ember).
+      required: false
+      selector:
+        text:
+    search:
+      name: Search Text
+      description: Case-insensitive substring filter across titles, summaries, IDs, and details.
+      required: false
+      selector:
+        text:
+    days:
+      name: Lookback Days
+      description: Optional number of days back to include.
+      required: false
+      selector:
+        number:
+          min: 1
+          max: 365
+          mode: box
+    limit:
+      name: Max Entries
+      description: Maximum number of log entries to return.
+      required: false
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 250
+          mode: box
+
+clear_ai_logs:
+  name: Clear AI & Pet Health Activity Logs
+  description: Clear all stored AI & Pet Health activity log entries or entries in a single category.
+  fields:
+    category:
+      name: Category
+      description: Optional category to clear (leave empty to clear all logs).
+      required: false
+      selector:
+        select:
+          options:
+            - "fix_mismatches"
+            - "auto_pet_id"
+            - "verify_visits"
+            - "research_alert"
+            - "ai_vision"
+            - "health_summary"
+            - "reassign"
+            - "alert_action"

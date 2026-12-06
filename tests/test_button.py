@@ -137,7 +137,7 @@ class TestFixPetIdButton(unittest.TestCase):
         asyncio.run(entity.async_press())
 
         coordinator.async_verify_visits_with_ai.assert_awaited_once_with(
-            trigger="service",
+            trigger="fix_mismatches",
             dry_run=False,
             limit=12,
             retry_unreassigned=True,

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.9.2 - 2026-12-05
+
+- **Persistent AI & Pet Health Activity Logger (`ai_log.py`):** Stores up to `250` structured entries in `.storage/ha_whisker_pet_id.ai_activity_log` with bounded prompt/response previews, emits `ha_whisker_pet_id_ai_log` events, and exposes lightweight summary sensor `sensor.ha_whisker_pet_id_ai_activity_log` (`< 1 KB` attributes).
+- **Full AI & Fix Flow Instrumentation:** Logs every **Fix Mismatches** run (including `0`-mismatch checks with scanned/flagged counts and duration), every Stage 1 photo and Stage 2 MP4 video **AI Vision** call (`ai_task.generate_data` prompts, responses, attachments, and errors), **Research & Fix with AI** runs, **Health AI Summaries** (and deterministic fallbacks), visit reassignments, and alert dismissals.
+- **Built-In Log Viewer Card (`custom:whisker-ai-log-card`) & Services:** Added `ha_whisker_pet_id.get_ai_logs` and `ha_whisker_pet_id.clear_ai_logs`, an interactive searchable/filterable log viewer card with expandable prompt/response inspection and lightbox snapshots, plus an inline **Fix Mismatches** completion feedback banner on **Smart Cat ID**.
+
 ## 0.9.1 - 2026-11-28
 
 - **24-Hour Cat Overview Consistency & Clarity:** Exposed `urine_24h`, `feces_24h`, and `zero_waste_24h` per-cat sensor attributes (`health.py` + `sensor.py`) so all four chips on **Cat Health Overview** (`custom:whisker-pet-overview-card`) measure the same rolling 24-hour window (`<N> visit(s) (24h)`, `💧`, `💩`, `⚠ <N> no waste`), and renamed the zero-waste chip from `empty` to `no waste`.
