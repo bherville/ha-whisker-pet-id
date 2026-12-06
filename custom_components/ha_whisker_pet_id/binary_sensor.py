@@ -9,7 +9,7 @@ from homeassistant.components.binary_sensor import (
     BinarySensorEntity,
 )
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -51,6 +51,13 @@ class WhiskerHealthAlertBinarySensor(
             model="Litter-Robot 5 Pet ID",
             entry_type=DeviceEntryType.SERVICE,
         )
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Attach originating household health Logbook context prior to writing state."""
+        if (ctx := self.coordinator.get_household_context()) is not None:
+            self.async_set_context(ctx)
+        super()._handle_coordinator_update()
 
     @property
     def is_on(self) -> bool:

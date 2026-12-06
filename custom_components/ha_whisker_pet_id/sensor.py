@@ -167,6 +167,7 @@ class WhiskerAlertHistorySensor(SensorEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe to alert history updates."""
         await super().async_added_to_hass()
+        self._alert_history.set_entity_id(self.entity_id)
         self.async_on_remove(
             self._alert_history.add_listener(self._handle_history_update)
         )
@@ -174,6 +175,8 @@ class WhiskerAlertHistorySensor(SensorEntity):
     @callback
     def _handle_history_update(self) -> None:
         """Write updated state when an alert opens or resolves."""
+        if (ctx := self._alert_history.last_context) is not None:
+            self.async_set_context(ctx)
         self.async_write_ha_state()
 
     @property
@@ -207,11 +210,14 @@ class WhiskerAiActivityLogSensor(SensorEntity):
     async def async_added_to_hass(self) -> None:
         """Subscribe to AI activity log updates."""
         await super().async_added_to_hass()
+        self._ai_log.set_entity_id(self.entity_id)
         self.async_on_remove(self._ai_log.add_listener(self._handle_log_update))
 
     @callback
     def _handle_log_update(self) -> None:
         """Write updated state when a log entry is recorded or cleared."""
+        if (ctx := self._ai_log.last_context) is not None:
+            self.async_set_context(ctx)
         self.async_write_ha_state()
 
     @property
@@ -249,10 +255,18 @@ class WhiskerHealthSummarySensor(
     async def async_added_to_hass(self) -> None:
         """Restore last generated Gemini summary across restarts until replaced."""
         await super().async_added_to_hass()
+        self.coordinator.register_household_entity_id(self.entity_id)
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state not in ("unknown", "unavailable"):
             self._restored_state = last_state.state
             self._restored_attrs = dict(last_state.attributes)
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Attach originating health Logbook context prior to writing state."""
+        if (ctx := self.coordinator.get_household_context()) is not None:
+            self.async_set_context(ctx)
+        super()._handle_coordinator_update()
 
     def _effective_data(self) -> dict[str, Any]:
         data = self.coordinator.data or {}
@@ -342,11 +356,19 @@ class WhiskerPetHealthSummarySensor(
     async def async_added_to_hass(self) -> None:
         """Restore prior Gemini per-cat text across restarts until next generation."""
         await super().async_added_to_hass()
+        self.coordinator.register_pet_entity_id(self._pet_name, self.entity_id)
         last_state = await self.async_get_last_state()
         if last_state is not None and last_state.state not in ("unknown", "unavailable"):
             self._restored_status = last_state.state
             self._restored_summary = last_state.attributes.get("summary")
             self._restored_mode = last_state.attributes.get("generation_mode")
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        """Attach originating per-cat health Logbook context prior to writing state."""
+        if (ctx := self.coordinator.get_pet_context(self._pet_name)) is not None:
+            self.async_set_context(ctx)
+        super()._handle_coordinator_update()
 
     def _pet_entry(self) -> tuple[dict[str, Any], dict[str, Any]]:
         data = self.coordinator.data or {}

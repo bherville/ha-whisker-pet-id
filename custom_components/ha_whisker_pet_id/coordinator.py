@@ -9,7 +9,7 @@ import time
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.event import (
@@ -88,6 +88,7 @@ from .const import (
     DEFAULT_WEIGHT_DRIFT_PCT,
     DEFAULT_WEIGHT_MISMATCH_LBS,
     DOMAIN,
+    EVENT_HEALTH_ACTIVITY,
     LITTERROBOT_DOMAIN,
     SNAPSHOT_LIVE_CAMERA_MAX_AGE_SECONDS,
     SNAPSHOT_MAX_FILES,
@@ -114,6 +115,154 @@ _LOGGER = logging.getLogger(__name__)
 
 _MAX_PROCESSED_IDS = 500
 _MAX_RECENT_DECISIONS = 25
+_MAX_ACTIVITY_NAME_CHARS = 140
+_MAX_ACTIVITY_MESSAGE_CHARS = 320
+
+_TRIGGER_LABELS: dict[str, str] = {
+    "daily_schedule": "Daily AI Summary",
+    "service": "Manual Refresh",
+    "cluster_alert": "Repeat-Visit Cluster",
+    "reactive_cluster": "Reactive Cluster Check",
+    "refresh": "Health Poll",
+}
+
+
+def _clip_activity_text(text: Any, max_len: int) -> str:
+    raw = " ".join(str(text or "").split())
+    if len(raw) <= max_len:
+        return raw
+    return f"{raw[: max_len - 1]}…"
+
+
+def _format_cluster_reason(cluster: dict[str, Any]) -> str:
+    count = int(cluster.get("count") or 0)
+    dur = cluster.get("duration_minutes")
+    dur_str = str(round(float(dur))) if isinstance(dur, (int, float)) else str(dur or 0)
+    zw = int(cluster.get("zero_waste_count") or 0)
+    if zw > 0:
+        return f"{count} quick visits in {dur_str} min ({zw} no waste)"
+    return f"{count} quick visits in {dur_str} min"
+
+
+def _build_pet_activity_cause(
+    pet_name: str,
+    stats: dict[str, Any],
+    summary_item: dict[str, Any],
+    prev_status: str | None,
+    new_status: str,
+    report: dict[str, Any],
+) -> tuple[str, str]:
+    """Return (concise_cause_name, fuller_message) for Logbook/Activity details."""
+    reasons: list[str] = []
+    clusters = [c for c in (stats.get("clusters") or []) if isinstance(c, dict)]
+    if clusters:
+        best_cluster = max(clusters, key=lambda c: int(c.get("count") or 0))
+        reasons.append(_format_cluster_reason(best_cluster))
+
+    if stats.get("absence_alert"):
+        hrs = stats.get("hours_since_last_visit")
+        limit = report.get("absence_alert_hours")
+        if hrs is not None and limit:
+            reasons.append(f"no visit for {float(hrs):.1f}h (limit {int(limit)}h)")
+        elif limit:
+            reasons.append(f"no recent visits (limit {int(limit)}h)")
+        else:
+            reasons.append("absence alert")
+
+    if stats.get("weight_drift_alert"):
+        pct = stats.get("weight_drift_pct")
+        baseline = stats.get("baseline_weight_lbs")
+        if isinstance(pct, (int, float)) and isinstance(baseline, (int, float)):
+            reasons.append(f"weight drift {float(pct):+.1f}% vs {float(baseline):.1f} lb")
+        else:
+            reasons.append("weight drift vs baseline")
+
+    transition = (
+        f"{prev_status} → {new_status}"
+        if prev_status and prev_status != new_status
+        else new_status
+    )
+    summary_text = " ".join(str(summary_item.get("summary") or "").split())
+    trigger_raw = str(report.get("trigger") or "refresh")
+    trigger_label = _TRIGGER_LABELS.get(trigger_raw, trigger_raw.replace("_", " ").title())
+    if report.get("generation_mode") == "gemini" and "AI" not in trigger_label:
+        trigger_label = f"{trigger_label} (AI)"
+
+    if reasons:
+        name = _clip_activity_text(f"{'; '.join(reasons)} ({transition})", _MAX_ACTIVITY_NAME_CHARS)
+    elif summary_text:
+        name = _clip_activity_text(f"{summary_text} ({transition})", _MAX_ACTIVITY_NAME_CHARS)
+    else:
+        name = _clip_activity_text(f"{trigger_label}: {pet_name} {transition}", _MAX_ACTIVITY_NAME_CHARS)
+
+    msg_parts: list[str] = [f"{trigger_label}: {pet_name} is {transition}"]
+    if reasons:
+        msg_parts.append("; ".join(reasons))
+    if summary_text:
+        msg_parts.append(summary_text)
+    message = _clip_activity_text(" — ".join(msg_parts), _MAX_ACTIVITY_MESSAGE_CHARS)
+    return name, message
+
+
+def _build_household_activity_cause(
+    prev_status: str | None,
+    new_status: str,
+    report: dict[str, Any],
+) -> tuple[str, str]:
+    """Return (concise_cause_name, fuller_message) for household health updates."""
+    reasons: list[str] = []
+    clusters = [c for c in (report.get("clusters") or []) if isinstance(c, dict)]
+    if clusters:
+        first = clusters[0]
+        cp = str(first.get("pet_name") or "").strip()
+        c_reason = _format_cluster_reason(first)
+        reasons.append(f"{cp}: {c_reason}" if cp else c_reason)
+
+    abs_alerts = [a for a in (report.get("absence_alerts") or []) if isinstance(a, dict)]
+    if abs_alerts:
+        ap = str(abs_alerts[0].get("pet_name") or "").strip()
+        hrs = abs_alerts[0].get("hours_since_last_visit")
+        if ap and hrs is not None:
+            reasons.append(f"{ap} no visit {float(hrs):.1f}h")
+        elif ap:
+            reasons.append(f"{ap} absence alert")
+
+    drift_alerts = [d for d in (report.get("weight_drift_alerts") or []) if isinstance(d, dict)]
+    if drift_alerts:
+        dp = str(drift_alerts[0].get("pet_name") or "").strip()
+        pct = drift_alerts[0].get("weight_drift_pct")
+        if dp and isinstance(pct, (int, float)):
+            reasons.append(f"{dp} weight {float(pct):+.1f}%")
+        elif dp:
+            reasons.append(f"{dp} weight drift")
+
+    transition = (
+        f"{prev_status} → {new_status}"
+        if prev_status and prev_status != new_status
+        else new_status
+    )
+    headline = " ".join(str(report.get("alert_message") or report.get("headline") or "").split())
+    trigger_raw = str(report.get("trigger") or "refresh")
+    trigger_label = _TRIGGER_LABELS.get(trigger_raw, trigger_raw.replace("_", " ").title())
+    if report.get("generation_mode") == "gemini" and "AI" not in trigger_label:
+        trigger_label = f"{trigger_label} (AI)"
+
+    if reasons:
+        name = _clip_activity_text(f"{'; '.join(reasons)} ({transition})", _MAX_ACTIVITY_NAME_CHARS)
+    elif headline:
+        name = _clip_activity_text(f"{headline} ({transition})", _MAX_ACTIVITY_NAME_CHARS)
+    else:
+        alert_pets = [str(p).strip() for p in (report.get("alert_pets") or []) if str(p or "").strip()]
+        pets_note = f" [{', '.join(alert_pets)}]" if alert_pets else ""
+        name = _clip_activity_text(f"{trigger_label}: {transition}{pets_note}", _MAX_ACTIVITY_NAME_CHARS)
+
+    msg_parts: list[str] = [f"{trigger_label}: Household {transition}"]
+    if reasons:
+        msg_parts.append("; ".join(reasons))
+    if headline:
+        msg_parts.append(headline)
+    message = _clip_activity_text(" — ".join(msg_parts), _MAX_ACTIVITY_MESSAGE_CHARS)
+    return name, message
 
 
 class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
@@ -134,6 +283,149 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._alert_history: AlertHistoryManager | None = None
         self._ai_log: AiActivityLogManager | None = None
         self._pet_avatars: dict[str, str] = {}
+        self._last_household_context: Context | None = None
+        self._last_pet_contexts: dict[str, Context] = {}
+        self._household_entity_id: str | None = None
+        self._pet_entity_ids: dict[str, str] = {}
+
+    def register_household_entity_id(self, entity_id: str | None) -> None:
+        """Register household health summary entity_id for Logbook context linking."""
+        if isinstance(entity_id, str) and entity_id.strip():
+            self._household_entity_id = entity_id.strip()
+
+    def register_pet_entity_id(self, pet_name: str, entity_id: str | None) -> None:
+        """Register per-cat health summary entity_id for Logbook context linking."""
+        if pet_name and isinstance(entity_id, str) and entity_id.strip():
+            self._pet_entity_ids[pet_name] = entity_id.strip()
+
+    def get_household_context(self) -> Context | None:
+        """Return latest Context associated with household health activity event."""
+        return self._last_household_context
+
+    def get_pet_context(self, pet_name: str) -> Context | None:
+        """Return latest Context associated with a cat's health activity event."""
+        return self._last_pet_contexts.get(pet_name)
+
+    def _fire_bus_event(
+        self, event_type: str, data: dict[str, Any], ctx: Context
+    ) -> None:
+        """Emit an HA event carrying ctx with graceful fallback for minimal test stubs."""
+        bus = getattr(self.hass, "bus", None)
+        async_fire = getattr(bus, "async_fire", None)
+        if not callable(async_fire):
+            return
+        try:
+            async_fire(event_type, data, context=ctx)
+        except TypeError:
+            async_fire(event_type, data)
+
+    def _emit_health_activity_contexts(
+        self, prev_data: dict[str, Any] | None, report: dict[str, Any]
+    ) -> None:
+        """Emit originating Logbook events and store Contexts prior to entity state updates."""
+        self._last_household_context = None
+        self._last_pet_contexts = {}
+        trigger = str(report.get("trigger") or "refresh")
+        if trigger == "startup":
+            return
+
+        gen_mode = str(report.get("generation_mode") or "fallback")
+        is_ai_or_manual = gen_mode == "gemini" or trigger in (
+            "service",
+            "daily_schedule",
+            "reactive_cluster",
+            "cluster_alert",
+        )
+
+        prev_summaries = (
+            prev_data.get("pet_summaries", {})
+            if isinstance(prev_data, dict) and isinstance(prev_data.get("pet_summaries"), dict)
+            else {}
+        )
+        pets_stats = report.get("pets") if isinstance(report.get("pets"), dict) else {}
+        pet_summaries = (
+            report.get("pet_summaries")
+            if isinstance(report.get("pet_summaries"), dict)
+            else {}
+        )
+
+        for pet_name, summary_item in pet_summaries.items():
+            if not isinstance(summary_item, dict):
+                continue
+            new_status = str(summary_item.get("status") or "normal")
+            prev_item = prev_summaries.get(pet_name)
+            prev_status = (
+                str(prev_item.get("status"))
+                if isinstance(prev_item, dict) and prev_item.get("status")
+                else None
+            )
+            changed = prev_status is not None and prev_status != new_status
+            initial_elevated = prev_status is None and new_status in ("watch", "alert")
+            should_emit = (
+                changed
+                or initial_elevated
+                or (
+                    is_ai_or_manual
+                    and (new_status in ("watch", "alert") or trigger == "service")
+                )
+            )
+            if not should_emit:
+                continue
+
+            stats = (
+                pets_stats.get(pet_name)
+                if isinstance(pets_stats.get(pet_name), dict)
+                else {}
+            )
+            name, message = _build_pet_activity_cause(
+                pet_name, stats, summary_item, prev_status, new_status, report
+            )
+            pet_ctx = Context()
+            self._last_pet_contexts[pet_name] = pet_ctx
+            self._fire_bus_event(
+                EVENT_HEALTH_ACTIVITY,
+                {
+                    "entity_id": self._pet_entity_ids.get(pet_name),
+                    "pet": pet_name,
+                    "status": new_status,
+                    "previous_status": prev_status,
+                    "trigger": trigger,
+                    "generation_mode": gen_mode,
+                    "name": name,
+                    "message": message,
+                },
+                pet_ctx,
+            )
+
+        new_overall = str(report.get("overall_status") or "normal")
+        prev_overall = (
+            str(prev_data.get("overall_status"))
+            if isinstance(prev_data, dict) and prev_data.get("overall_status")
+            else None
+        )
+        hh_changed = prev_overall is not None and prev_overall != new_overall
+        hh_initial_elevated = prev_overall is None and new_overall in ("watch", "alert")
+        if hh_changed or hh_initial_elevated or is_ai_or_manual:
+            hh_name, hh_message = _build_household_activity_cause(
+                prev_overall, new_overall, report
+            )
+            hh_ctx = Context()
+            self._last_household_context = hh_ctx
+            self._fire_bus_event(
+                EVENT_HEALTH_ACTIVITY,
+                {
+                    "entity_id": self._household_entity_id,
+                    "pet": None,
+                    "status": new_overall,
+                    "previous_status": prev_overall,
+                    "alert_pets": list(report.get("alert_pets") or []),
+                    "trigger": trigger,
+                    "generation_mode": gen_mode,
+                    "name": hh_name,
+                    "message": hh_message,
+                },
+                hh_ctx,
+            )
 
     def attach_alert_history(self, alert_history: AlertHistoryManager) -> None:
         """Attach persistent alert history manager."""
@@ -185,12 +477,14 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Bootstrap deterministic health snapshot on initial setup without spending LLM tokens."""
+        prev_data = self.data if isinstance(self.data, dict) else None
         report = await self.async_build_report(
             trigger="startup" if not self._bootstrap_done else "refresh",
             use_ai=False,
         )
         if self._alert_history is not None:
             await self._alert_history.async_record_health_report(report)
+        self._emit_health_activity_contexts(prev_data, report)
         return report
 
     async def async_build_report(
@@ -467,6 +761,7 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         robot_id: str | None = None,
     ) -> dict[str, Any]:
         """Generate a fresh summary, update coordinator entities, and optionally notify."""
+        prev_data = self.data if isinstance(self.data, dict) else None
         report = await self.async_build_report(
             trigger=trigger,
             use_ai=use_ai,
@@ -474,6 +769,7 @@ class WhiskerHealthCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ai_task_entity=ai_task_entity,
             robot_id=robot_id,
         )
+        self._emit_health_activity_contexts(prev_data, report)
         self.async_set_updated_data(report)
 
         sent_to: list[str] = []

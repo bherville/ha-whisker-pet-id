@@ -194,7 +194,7 @@ class TestFrontendCards(unittest.TestCase):
             / "ha-whisker-pet-id-cards.js"
         ).read_text(encoding="utf-8")
         for marker in (
-            'CARD_VERSION = "0.9.2"',
+            'CARD_VERSION = "0.9.3"',
             "whisker-health-archive-card",
             "whisker-auto-pet-id-card",
             "whisker-pet-overview-card",

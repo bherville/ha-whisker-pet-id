@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import logging
 from typing import Any, Callable
 
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 
 from .api import parse_timestamp
@@ -37,6 +37,18 @@ class AlertHistoryManager:
         )
         self._entries: list[dict[str, Any]] = []
         self._listeners: list[Callable[[], None]] = []
+        self._last_context: Context | None = None
+        self._entity_id: str | None = None
+
+    def set_entity_id(self, entity_id: str | None) -> None:
+        """Register the alert history sensor entity_id for Logbook linking."""
+        if isinstance(entity_id, str) and entity_id.strip():
+            self._entity_id = entity_id.strip()
+
+    @property
+    def last_context(self) -> Context | None:
+        """Return the latest Context created for an emitted alert event."""
+        return self._last_context
 
     def add_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
         """Register a listener invoked whenever alert history changes."""
@@ -50,11 +62,14 @@ class AlertHistoryManager:
         return _unsub
 
     def _notify_listeners(self) -> None:
-        for listener in list(self._listeners):
-            try:
-                listener()
-            except Exception as err:
-                _LOGGER.debug("Alert history listener error: %s", err)
+        try:
+            for listener in list(self._listeners):
+                try:
+                    listener()
+                except Exception as err:
+                    _LOGGER.debug("Alert history listener error: %s", err)
+        finally:
+            self._last_context = None
 
     async def async_load(self) -> None:
         """Load persisted alerts from Home Assistant storage."""
@@ -91,21 +106,26 @@ class AlertHistoryManager:
 
     def _fire_alert_event(self, action: str, entry: dict[str, Any]) -> None:
         """Emit a native HA event for Logbook and automations."""
+        ctx = Context()
+        self._last_context = ctx
         bus = getattr(self.hass, "bus", None)
         async_fire = getattr(bus, "async_fire", None)
         if callable(async_fire):
-            async_fire(
-                EVENT_ALERT,
-                {
-                    "action": action,
-                    "alert_id": entry.get("alert_id"),
-                    "source": entry.get("source"),
-                    "severity": entry.get("severity"),
-                    "pets": entry.get("pets", []),
-                    "headline": entry.get("headline", ""),
-                    "status": entry.get("status"),
-                },
-            )
+            payload: dict[str, Any] = {
+                "action": action,
+                "alert_id": entry.get("alert_id"),
+                "source": entry.get("source"),
+                "severity": entry.get("severity"),
+                "pets": entry.get("pets", []),
+                "headline": entry.get("headline", ""),
+                "status": entry.get("status"),
+            }
+            if self._entity_id:
+                payload["entity_id"] = self._entity_id
+            try:
+                async_fire(EVENT_ALERT, payload, context=ctx)
+            except TypeError:
+                async_fire(EVENT_ALERT, payload)
 
     def _find_entry(self, alert_id: str) -> dict[str, Any] | None:
         for item in self._entries:

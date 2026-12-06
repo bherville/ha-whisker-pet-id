@@ -41,6 +41,7 @@ def _ensure_stubs() -> None:
         ha_core.HomeAssistant = type("HomeAssistant", (), {})
         ha_core.CALLBACK_TYPE = object
         ha_core.callback = lambda fn: fn
+        ha_core.Context = type("Context", (), {"__init__": lambda self: setattr(self, "id", "ctx")})
         sys.modules["homeassistant.core"] = ha_core
     else:
         ha_core = sys.modules["homeassistant.core"]
@@ -48,6 +49,8 @@ def _ensure_stubs() -> None:
             ha_core.CALLBACK_TYPE = object
         if not hasattr(ha_core, "callback"):
             ha_core.callback = lambda fn: fn
+        if not hasattr(ha_core, "Context"):
+            ha_core.Context = type("Context", (), {"__init__": lambda self: setattr(self, "id", "ctx")})
     if "homeassistant.exceptions" not in sys.modules:
         ha_exc = types.ModuleType("homeassistant.exceptions")
         ha_exc.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
@@ -97,7 +100,7 @@ class TestAlertHistoryManager(unittest.IsolatedAsyncioTestCase):
     def _make_hass(self):
         events = []
         bus = SimpleNamespace(
-            async_fire=lambda event_type, data: events.append((event_type, data))
+            async_fire=lambda event_type, data, context=None: events.append((event_type, data))
         )
         hass = SimpleNamespace(bus=bus)
         return hass, events

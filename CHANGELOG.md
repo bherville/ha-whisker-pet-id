@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.3 - 2026-12-05
+
+- **Home Assistant Logbook & Activity Details Integration (`logbook.py`):** Implemented native `async_describe_events` support for `ha_whisker_pet_id_health_activity`, `ha_whisker_pet_id_alert`, and `ha_whisker_pet_id_ai_log` events so Home Assistant's **Activity** feed and **More Info → Activity details → What happened** display concrete causes (repeat-visit clusters, absence duration, weight drift, AI health summaries, alert open/resolve actions, Fix Mismatches, and AI Vision activity) instead of `"No cause was recorded for this activity."`.
+- **Entity `Context` Propagation:** Attached originating event `Context` instances to `sensor.ha_whisker_pet_id_health_summary`, per-cat `sensor.ha_whisker_pet_id_*_health_summary`, `binary_sensor.ha_whisker_pet_id_health_alert`, `sensor.ha_whisker_pet_id_alert_history`, and `sensor.ha_whisker_pet_id_ai_activity_log` state writes going forward without exposing non-JSON-serializable objects in service responses.
+
 ## 0.9.2 - 2026-12-05
 
 - **Persistent AI & Pet Health Activity Logger (`ai_log.py`):** Stores up to `250` structured entries in `.storage/ha_whisker_pet_id.ai_activity_log` with bounded prompt/response previews, emits `ha_whisker_pet_id_ai_log` events, and exposes lightweight summary sensor `sensor.ha_whisker_pet_id_ai_activity_log` (`< 1 KB` attributes).

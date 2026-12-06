@@ -8,7 +8,7 @@ import logging
 from typing import Any, Callable
 import uuid
 
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
 from homeassistant.helpers.storage import Store
 
 from .api import parse_timestamp
@@ -75,6 +75,18 @@ class AiActivityLogManager:
         )
         self._entries: list[dict[str, Any]] = []
         self._listeners: list[Callable[[], None]] = []
+        self._last_context: Context | None = None
+        self._entity_id: str | None = None
+
+    def set_entity_id(self, entity_id: str | None) -> None:
+        """Register the AI activity log sensor entity_id for Logbook linking."""
+        if isinstance(entity_id, str) and entity_id.strip():
+            self._entity_id = entity_id.strip()
+
+    @property
+    def last_context(self) -> Context | None:
+        """Return the latest Context created for an emitted AI log event."""
+        return self._last_context
 
     def add_listener(self, listener: Callable[[], None]) -> CALLBACK_TYPE:
         """Register a listener invoked whenever log entries change."""
@@ -88,32 +100,40 @@ class AiActivityLogManager:
         return _unsub
 
     def _notify_listeners(self) -> None:
-        for listener in list(self._listeners):
-            try:
-                listener()
-            except Exception as err:
-                _LOGGER.debug("AI activity log listener error: %s", err)
+        try:
+            for listener in list(self._listeners):
+                try:
+                    listener()
+                except Exception as err:
+                    _LOGGER.debug("AI activity log listener error: %s", err)
+        finally:
+            self._last_context = None
 
     def _fire_log_event(self, entry: dict[str, Any]) -> None:
         """Emit a compact HA event for Logbook and automations."""
+        ctx = Context()
+        self._last_context = ctx
         bus = getattr(self.hass, "bus", None)
         async_fire = getattr(bus, "async_fire", None)
         if callable(async_fire):
-            async_fire(
-                EVENT_AI_LOG,
-                {
-                    "id": entry.get("id"),
-                    "category": entry.get("category"),
-                    "level": entry.get("level"),
-                    "title": entry.get("title"),
-                    "summary": entry.get("summary"),
-                    "pet": entry.get("pet"),
-                    "event_id": entry.get("event_id"),
-                    "alert_id": entry.get("alert_id"),
-                    "outcome": entry.get("outcome"),
-                    "duration_ms": entry.get("duration_ms"),
-                },
-            )
+            payload: dict[str, Any] = {
+                "id": entry.get("id"),
+                "category": entry.get("category"),
+                "level": entry.get("level"),
+                "title": entry.get("title"),
+                "summary": entry.get("summary"),
+                "pet": entry.get("pet"),
+                "event_id": entry.get("event_id"),
+                "alert_id": entry.get("alert_id"),
+                "outcome": entry.get("outcome"),
+                "duration_ms": entry.get("duration_ms"),
+            }
+            if self._entity_id:
+                payload["entity_id"] = self._entity_id
+            try:
+                async_fire(EVENT_AI_LOG, payload, context=ctx)
+            except TypeError:
+                async_fire(EVENT_AI_LOG, payload)
 
     async def async_load(self) -> None:
         """Load persisted AI activity entries from Home Assistant storage."""
@@ -199,8 +219,8 @@ class AiActivityLogManager:
         }
 
         self._entries.insert(0, entry)
-        await self.async_save()
         self._fire_log_event(entry)
+        await self.async_save()
 
         log_msg = "[%s/%s] %s — %s"
         if norm_lvl == "error":
@@ -313,6 +333,19 @@ class AiActivityLogManager:
             ]
         cleared = before - len(self._entries)
         if cleared > 0:
+            self._fire_log_event(
+                {
+                    "id": uuid.uuid4().hex[:12],
+                    "category": "alert_action",
+                    "level": "info",
+                    "title": "Cleared AI & Pet Health logs",
+                    "summary": (
+                        f"Cleared {cleared} {cat_cf} log entries"
+                        if cat_cf
+                        else f"Cleared {cleared} log entries"
+                    ),
+                }
+            )
             await self.async_save()
         return {"cleared": cleared, "remaining": len(self._entries)}
 

@@ -44,6 +44,7 @@ def _ensure_stubs() -> None:
         ha_core.HomeAssistant = type("HomeAssistant", (), {})
         ha_core.CALLBACK_TYPE = object
         ha_core.callback = lambda fn: fn
+        ha_core.Context = type("Context", (), {"__init__": lambda self: setattr(self, "id", "ctx")})
         sys.modules["homeassistant.core"] = ha_core
     else:
         ha_core = sys.modules["homeassistant.core"]
@@ -51,6 +52,8 @@ def _ensure_stubs() -> None:
             ha_core.CALLBACK_TYPE = object
         if not hasattr(ha_core, "callback"):
             ha_core.callback = lambda fn: fn
+        if not hasattr(ha_core, "Context"):
+            ha_core.Context = type("Context", (), {"__init__": lambda self: setattr(self, "id", "ctx")})
     if "homeassistant.exceptions" not in sys.modules:
         ha_exc = types.ModuleType("homeassistant.exceptions")
         ha_exc.HomeAssistantError = type("HomeAssistantError", (Exception,), {})
@@ -131,7 +134,9 @@ def _make_hass(*, ai_response: dict | None = None, ai_error: Exception | None = 
         return fn(*args)
 
     return SimpleNamespace(
-        bus=SimpleNamespace(async_fire=lambda ev_type, data: events.append((ev_type, data))),
+        bus=SimpleNamespace(
+            async_fire=lambda ev_type, data, context=None: events.append((ev_type, data))
+        ),
         services=SimpleNamespace(
             has_service=lambda d, s: True,
             async_call=AsyncMock(side_effect=async_call),
